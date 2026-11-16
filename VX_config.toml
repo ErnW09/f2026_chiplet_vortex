@@ -369,6 +369,17 @@ VX_CFG_L3_CRSQ_SIZE = 0
 VX_CFG_L3_NUM_BANKS = "expr: pow(2, clog2(min($VX_CFG_L3_NUM_REQS, 16)))"
 VX_CFG_L3_MEM_PORTS = "expr: min($VX_CFG_L3_NUM_BANKS, $VX_CFG_PLATFORM_MEMORY_NUM_BANKS) if $VX_CFG_L3_ENABLE else min($VX_CFG_L3_NUM_REQS, $VX_CFG_PLATFORM_MEMORY_NUM_BANKS)"
 
+[chiplet]
+# CS254A chiplet study (SimX only). The control link between the KMU (the
+# coordinator) and each core's CTA dispatcher, in cycles each way: a CTA
+# reaches the core, and its admission credit the KMU, this many cycles later,
+# one message per cycle per lane. 1 is stock Vortex (a single register slice).
+VX_CFG_KMU_LINK_LATENCY = 1
+# Launch buffer depth: the CTAs a core may hold that it has not yet admitted.
+# The buffer sits on the core side of the control link, so a deeper buffer
+# hides a longer link. 2 is stock Vortex.
+VX_CFG_KMU_LAUNCH_CREDITS = 2
+
 [lmem]
 lmem_bytes_per_bank = 2048
 # Narrow cores must keep a usable shared-memory window: scaling capacity with

@@ -52,10 +52,12 @@ public:
   // rests on explicit slot accounting, not on transport back-pressure.
   std::vector<SimChannel<uint8_t>> credit_in;
 
-  // Each core's launch buffer holds two CTAs it has not yet admitted. A
-  // deeper buffer would commit work to a busy core early and keep it from a
-  // core that frees a slot sooner.
-  static constexpr uint32_t LAUNCH_CREDITS = 2;
+  // Each core's launch buffer holds VX_CFG_KMU_LAUNCH_CREDITS CTAs it has not
+  // yet admitted (2 in stock Vortex). A deeper buffer hides a longer control
+  // link (VX_CFG_KMU_LINK_LATENCY), but commits work to a busy core early and
+  // keeps it from a core that frees a slot sooner.
+  static constexpr uint32_t LAUNCH_CREDITS = VX_CFG_KMU_LAUNCH_CREDITS;
+  static_assert(LAUNCH_CREDITS >= 1, "a core needs at least one launch credit");
 
   Kmu(const SimContext& ctx, const char* name, uint32_t num_cores);
 

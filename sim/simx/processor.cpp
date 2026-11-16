@@ -15,6 +15,7 @@
 #include "processor_impl.h"
 #include "core.h"
 #include "scheduler.h"
+#include "delay_buffer.h"
 #include <VX_types.h>
 #ifdef VX_CFG_EXT_RTU_ENABLE
 #include "rtu_raylog.h"
@@ -78,12 +79,28 @@ ProcessorImpl::ProcessorImpl()
   // Launch bus: a registered, credit-gated lane from the KMU to each core's
   // dispatcher; CTAs cross into the core's domain through the slice, and
   // admission credits return to the KMU through a slice of their own.
+  //
+  // The lane and the credit return together model the control link to the
+  // coordinator, VX_CFG_KMU_LINK_LATENCY cycles each way. The slices keep
+  // their 1-cycle registered crossing; any further latency is a DelayBuffer on
+  // the uncore side (before the lane slice, after the credit slice), the same
+  // way the L2 link is built. At latency 1 no buffer is inserted, so the
+  // launch bus is stock Vortex.
+  static_assert(VX_CFG_KMU_LINK_LATENCY >= 1, "the control link needs a registered delay");
+  constexpr uint32_t ctrl_link_extra = VX_CFG_KMU_LINK_LATENCY - 1;
   constexpr uint32_t cores_per_cluster = NUM_SOCKETS * VX_CFG_SOCKET_SIZE;
   for (uint32_t i = 0; i < total_cores; ++i) {
     snprintf(sname, 100, "kmu-lane%d", i);
     auto slice = RegSlice<kmu_req_t>::Create(sname, 1);
     auto* core = clusters_.at(i / cores_per_cluster)->get_core(i % cores_per_cluster);
-    kmu_->bus_out.at(i).bind(&slice->In);
+    if constexpr (ctrl_link_extra != 0) {
+      snprintf(sname, 100, "kmu-link-req%d", i);
+      auto link = DelayBuffer<kmu_req_t>::Create(sname, ctrl_link_extra);
+      kmu_->bus_out.at(i).bind(&link->In);
+      link->Out.bind(&slice->In);
+    } else {
+      kmu_->bus_out.at(i).bind(&slice->In);
+    }
     slice->Out.bind(&core->scheduler().cta_dispatcher()->bus_in);
     snprintf(sname, 100, "kmu-credit%d", i);
     RegSlice<uint8_t>::Ptr cslice;
@@ -94,7 +111,14 @@ ProcessorImpl::ProcessorImpl()
       cslice = RegSlice<uint8_t>::Create(sname, 1);
     }
     core->scheduler().cta_dispatcher()->credit_out.bind(&cslice->In);
-    cslice->Out.bind(&kmu_->credit_in.at(i));
+    if constexpr (ctrl_link_extra != 0) {
+      snprintf(sname, 100, "kmu-link-credit%d", i);
+      auto link = DelayBuffer<uint8_t>::Create(sname, ctrl_link_extra);
+      cslice->Out.bind(&link->In);
+      link->Out.bind(&kmu_->credit_in.at(i));
+    } else {
+      cslice->Out.bind(&kmu_->credit_in.at(i));
+    }
   }
 
   // create L3 cache; when L3 is enabled it is the LLC, otherwise it is a
@@ -312,6 +336,23 @@ int ProcessorImpl::run() {
   kmu_->start();
   this->forward_delegated_launch();
 
+  // CS254A launch accounting. A core's cycle counter (MCYCLE, and so the
+  // runtime's PERF line) advances only while the core has work, so it leaves
+  // out the launch overhead this study measures: cycles a core waits for its
+  // first CTA, for the next CTA over the control link, and after its last
+  // warp. Measure the launch's wall-clock cycles here instead, and count each
+  // core's idle cycles as wall-clock minus busy.
+  constexpr uint32_t cores_per_cluster = NUM_SOCKETS * VX_CFG_SOCKET_SIZE;
+  constexpr uint32_t total_cores = VX_CFG_NUM_CLUSTERS * cores_per_cluster;
+  auto core_busy = [&](uint32_t i) {
+    return clusters_.at(i / cores_per_cluster)->get_core(i % cores_per_cluster)->perf_stats().cycles;
+  };
+  std::vector<uint64_t> busy_start(total_cores);
+  for (uint32_t i = 0; i < total_cores; ++i) {
+    busy_start[i] = core_busy(i);
+  }
+  uint64_t start_cycle = SimPlatform::instance().cycles();
+
   bool done;
   int exitcode = 0;
   do {
@@ -343,6 +384,16 @@ int ProcessorImpl::run() {
     done = (!any_running || faulted) && SimPlatform::instance().idle();
     perf_mem_latency_ += perf_mem_pending_reads_;
   } while (!done);
+
+  uint64_t wall_cycles = SimPlatform::instance().cycles() - start_cycle;
+  uint64_t idle_cycles = 0;
+  for (uint32_t i = 0; i < total_cores; ++i) {
+    uint64_t busy = core_busy(i) - busy_start[i];
+    idle_cycles += (wall_cycles > busy) ? (wall_cycles - busy) : 0;
+  }
+  std::cout << "LAUNCH: wall_cycles=" << wall_cycles
+            << ", core_idle_cycles=" << idle_cycles
+            << ", cores=" << total_cores << std::endl;
 
   return exitcode;
 }

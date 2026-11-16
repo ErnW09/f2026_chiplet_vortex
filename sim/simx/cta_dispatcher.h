@@ -45,8 +45,11 @@ struct cta_warp_record_t {
 // lane's frontend slice.
 class CtaDispatcher : public SimObject<CtaDispatcher> {
 public:
-  // Launch-lane endpoint (capacity 1): the CTA the KMU has committed to this
-  // core. An unadmitted CTA stays here, holding the lane's credit.
+  // Launch-lane endpoint: the core's launch buffer, sized to the KMU's launch
+  // credits (stock Vortex: capacity 1, with the second credited CTA waiting in
+  // the KMU-side lane slice). Keeping every credited CTA on the core side means
+  // a long control link is hidden by the buffer, not paid on each admission.
+  // An unadmitted CTA stays here, holding the lane's credit.
   SimChannel<kmu_req_t> bus_in;
 
   // Credit return to the KMU: one message per admitted CTA, so launch pacing

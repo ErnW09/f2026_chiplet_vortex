@@ -22,7 +22,7 @@ using namespace vortex;
 
 CtaDispatcher::CtaDispatcher(const SimContext& ctx, const char* name, Core* core)
   : SimObject<CtaDispatcher>(ctx, name)
-  , bus_in(this, 1)
+  , bus_in(this, Kmu::LAUNCH_CREDITS)
   , credit_out(this)
   , core_(core)
   , num_threads_(VX_CFG_NUM_THREADS)

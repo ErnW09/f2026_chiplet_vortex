@@ -19,7 +19,9 @@ using namespace vortex;
 Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores)
   : SimObject<Kmu>(ctx, name)
   , bus_out(num_cores, this)
-  , credit_in(num_cores, this)
+  // Room for every outstanding credit, so a long control link never holds a
+  // credit back on the core side.
+  , credit_in(num_cores, SimChannel<uint8_t>(this, LAUNCH_CREDITS))
   , PC_(0)
   , entry_(0)
   , param_(0)
