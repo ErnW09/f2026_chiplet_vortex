@@ -387,6 +387,16 @@ VX_CFG_KMU_LAUNCH_CREDITS = 2
 # 2 = interleaved (group g goes to chiplet g % C). A CTA group is one
 # cluster_dim cluster, so a cluster of CTAs is never split across chiplets.
 VX_CFG_CHIPLET_DISPATCH = 0
+# Data link: the die-to-die path between each chiplet (cluster) and the shared
+# L3, one lane for requests and one for responses. LATENCY is the cycles added
+# each way on top of the stock 1-cycle crossing. BW is the bytes per cycle each
+# lane can carry (0 = unlimited). HEADER is the bytes of command and address on
+# every message; a block of VX_CFG_MEM_BLOCK_SIZE bytes of data rides with
+# writes, atomics and read responses. LATENCY = 0 and BW = 0 builds no link and
+# is stock Vortex.
+VX_CFG_DATA_LINK_LATENCY = 0
+VX_CFG_DATA_LINK_BW = 0
+VX_CFG_DATA_LINK_HEADER = 8
 
 [lmem]
 lmem_bytes_per_bank = 2048

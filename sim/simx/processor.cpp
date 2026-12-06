@@ -193,8 +193,34 @@ ProcessorImpl::ProcessorImpl()
   // connect L3 core interfaces
   for (uint32_t i = 0; i < VX_CFG_NUM_CLUSTERS; ++i) {
     for (uint32_t j = 0; j < VX_CFG_L2_MEM_PORTS; ++j) {
-      clusters_.at(i)->mem_req_out.at(j).bind(&l3cache_->core_req_in.at(i * VX_CFG_L2_MEM_PORTS + j));
-      l3cache_->core_rsp_out.at(i * VX_CFG_L2_MEM_PORTS + j).bind(&clusters_.at(i)->mem_rsp_in.at(j));
+      auto& l3_req = l3cache_->core_req_in.at(i * VX_CFG_L2_MEM_PORTS + j);
+      auto& l3_rsp = l3cache_->core_rsp_out.at(i * VX_CFG_L2_MEM_PORTS + j);
+      if constexpr (VX_CFG_DATA_LINK_LATENCY != 0 || VX_CFG_DATA_LINK_BW != 0) {
+        // Die-to-die data link between this chiplet's L2 and the shared L3.
+        constexpr uint32_t hdr = VX_CFG_DATA_LINK_HEADER;
+        snprintf(sname, 100, "data-link-req%d-%d", i, j);
+        auto req_link = BwLink<MemReq>::Create(sname, VX_CFG_DATA_LINK_LATENCY, VX_CFG_DATA_LINK_BW,
+          [](const MemReq& r, uint32_t& bytes, uint32_t& kind) {
+            bool data = memop_is_write(r.op) || memop_is_atomic(r.op);
+            bytes = hdr + (data ? VX_CFG_MEM_BLOCK_SIZE : 0);
+            kind = (r.op == MemOp::LD) ? 0 : (r.op == MemOp::ST) ? 1 : memop_is_atomic(r.op) ? 2 : 3;
+          });
+        clusters_.at(i)->mem_req_out.at(j).bind(&req_link->In);
+        req_link->Out.bind(&l3_req);
+        snprintf(sname, 100, "data-link-rsp%d-%d", i, j);
+        auto rsp_link = BwLink<MemRsp>::Create(sname, VX_CFG_DATA_LINK_LATENCY, VX_CFG_DATA_LINK_BW,
+          [](const MemRsp& r, uint32_t& bytes, uint32_t& kind) {
+            bytes = hdr + (r.data ? VX_CFG_MEM_BLOCK_SIZE : 0);
+            kind = 0;
+          });
+        l3_rsp.bind(&rsp_link->In);
+        rsp_link->Out.bind(&clusters_.at(i)->mem_rsp_in.at(j));
+        data_req_links_.push_back(req_link);
+        data_rsp_links_.push_back(rsp_link);
+      } else {
+        clusters_.at(i)->mem_req_out.at(j).bind(&l3_req);
+        l3_rsp.bind(&clusters_.at(i)->mem_rsp_in.at(j));
+      }
     }
   }
 
@@ -369,6 +395,8 @@ int ProcessorImpl::run() {
     busy_start[i] = core_busy(i);
   }
   uint64_t start_cycle = SimPlatform::instance().cycles();
+  for (auto& l : data_req_links_) l->clear_stats();
+  for (auto& l : data_rsp_links_) l->clear_stats();
 
   bool done;
   int exitcode = 0;
@@ -418,6 +446,21 @@ int ProcessorImpl::run() {
       std::cout << (k ? "," : "") << kmus_[k]->issued();
     }
     std::cout << std::endl;
+  }
+
+  // Per-link traffic for this launch. req kinds: rd (LD), wr (ST), amo, other.
+  // rsp: read responses. Each pair is messages/bytes.
+  for (uint32_t k = 0; k < data_req_links_.size(); ++k) {
+    const auto& q = data_req_links_[k]->stats();
+    const auto& r = data_rsp_links_[k]->stats();
+    std::cout << "DATALINK: link=" << k
+              << " req_rd=" << q.msgs[0] << "/" << q.bytes[0]
+              << " req_wr=" << q.msgs[1] << "/" << q.bytes[1]
+              << " req_amo=" << q.msgs[2] << "/" << q.bytes[2]
+              << " req_other=" << q.msgs[3] << "/" << q.bytes[3]
+              << " rsp_rd=" << r.msgs[0] << "/" << r.bytes[0]
+              << " req_bw_stall=" << q.bw_stall_cycles
+              << " rsp_bw_stall=" << r.bw_stall_cycles << std::endl;
   }
 
   return exitcode;

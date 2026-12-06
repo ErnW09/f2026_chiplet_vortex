@@ -18,6 +18,7 @@
 #include "constants.h"
 #include "cluster.h"
 #include "kmu.h"
+#include "bw_link.h"
 #include "gbar_unit.h"
 #include "cp_llc_port.h"
 
@@ -107,6 +108,11 @@ private:
   // One KMU in monolithic/coordinator mode (VX_CFG_CHIPLET_DISPATCH == 0), one
   // per cluster (chiplet) in local-view mode.
   std::vector<Kmu::Ptr> kmus_;
+
+  // Die-to-die data link lanes, one request and one response lane per cluster
+  // memory port. Empty when the link is off (latency 0 and unlimited bandwidth).
+  std::vector<BwLink<MemReq>::Ptr> data_req_links_;
+  std::vector<BwLink<MemRsp>::Ptr> data_rsp_links_;
   std::vector<Cluster::Ptr> clusters_;
   GbarUnit::Ptr gbar_unit_;     // device-level global barrier (multi-cluster)
   Memory::Ptr memsim_;
