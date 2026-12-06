@@ -49,7 +49,16 @@ ProcessorImpl::ProcessorImpl()
 
   // create kernel management unit (SimObject)
   constexpr uint32_t total_cores = VX_CFG_NUM_CLUSTERS * NUM_SOCKETS * VX_CFG_SOCKET_SIZE;
-  kmu_ = Kmu::Create("kmu", total_cores);
+  // Local view (VX_CFG_CHIPLET_DISPATCH != 0): a KMU per chiplet, each feeding
+  // only its own cluster's cores. Otherwise a single central KMU.
+  char sname_kmu[32];
+  constexpr bool static_dispatch = VX_CFG_CHIPLET_DISPATCH != 0;
+  constexpr uint32_t num_kmus = static_dispatch ? VX_CFG_NUM_CLUSTERS : 1;
+  constexpr uint32_t cores_per_kmu = total_cores / num_kmus;
+  for (uint32_t k = 0; k < num_kmus; ++k) {
+    snprintf(sname_kmu, sizeof(sname_kmu), "kmu%d", k);
+    kmus_.push_back(Kmu::Create(sname_kmu, cores_per_kmu, k, num_kmus));
+  }
 
   // create memory simulator; with the CP writing into the last-level cache,
   // the memory side carries a transfer's fills across the launch reset
@@ -87,8 +96,16 @@ ProcessorImpl::ProcessorImpl()
   // way the L2 link is built. At latency 1 no buffer is inserted, so the
   // launch bus is stock Vortex.
   static_assert(VX_CFG_KMU_LINK_LATENCY >= 1, "the control link needs a registered delay");
-  constexpr uint32_t ctrl_link_extra = VX_CFG_KMU_LINK_LATENCY - 1;
+  // Local view has no control link on the launch path: each chiplet's KMU sits
+  // next to its cores, so the stock 1-cycle registered crossing is all there is.
+  constexpr uint32_t ctrl_link_extra = static_dispatch ? 0 : VX_CFG_KMU_LINK_LATENCY - 1;
   constexpr uint32_t cores_per_cluster = NUM_SOCKETS * VX_CFG_SOCKET_SIZE;
+  auto kmu_of = [&](uint32_t core) -> Kmu::Ptr& {
+    return kmus_.at(static_dispatch ? core / cores_per_cluster : 0);
+  };
+  auto kmu_lane = [&](uint32_t core) -> uint32_t {
+    return static_dispatch ? core % cores_per_cluster : core;
+  };
   for (uint32_t i = 0; i < total_cores; ++i) {
     snprintf(sname, 100, "kmu-lane%d", i);
     auto slice = RegSlice<kmu_req_t>::Create(sname, 1);
@@ -96,10 +113,10 @@ ProcessorImpl::ProcessorImpl()
     if constexpr (ctrl_link_extra != 0) {
       snprintf(sname, 100, "kmu-link-req%d", i);
       auto link = DelayBuffer<kmu_req_t>::Create(sname, ctrl_link_extra);
-      kmu_->bus_out.at(i).bind(&link->In);
+      kmu_of(i)->bus_out.at(kmu_lane(i)).bind(&link->In);
       link->Out.bind(&slice->In);
     } else {
-      kmu_->bus_out.at(i).bind(&slice->In);
+      kmu_of(i)->bus_out.at(kmu_lane(i)).bind(&slice->In);
     }
     slice->Out.bind(&core->scheduler().cta_dispatcher()->bus_in);
     snprintf(sname, 100, "kmu-credit%d", i);
@@ -115,9 +132,9 @@ ProcessorImpl::ProcessorImpl()
       snprintf(sname, 100, "kmu-link-credit%d", i);
       auto link = DelayBuffer<uint8_t>::Create(sname, ctrl_link_extra);
       cslice->Out.bind(&link->In);
-      link->Out.bind(&kmu_->credit_in.at(i));
+      link->Out.bind(&kmu_of(i)->credit_in.at(kmu_lane(i)));
     } else {
-      cslice->Out.bind(&kmu_->credit_in.at(i));
+      cslice->Out.bind(&kmu_of(i)->credit_in.at(kmu_lane(i)));
     }
   }
 
@@ -333,7 +350,7 @@ void ProcessorImpl::flush_caches(bool l1_only) {
 
 int ProcessorImpl::run() {
   this->launch_reset();
-  kmu_->start();
+  for (auto& k : kmus_) k->start();
   this->forward_delegated_launch();
 
   // CS254A launch accounting. A core's cycle counter (MCYCLE, and so the
@@ -394,6 +411,14 @@ int ProcessorImpl::run() {
   std::cout << "LAUNCH: wall_cycles=" << wall_cycles
             << ", core_idle_cycles=" << idle_cycles
             << ", cores=" << total_cores << std::endl;
+  if constexpr (VX_CFG_CHIPLET_DISPATCH != 0) {
+    std::cout << "LAUNCH: dispatch=" << (VX_CFG_CHIPLET_DISPATCH == 1 ? "contiguous" : "interleaved")
+              << ", ctas_per_chiplet=";
+    for (uint32_t k = 0; k < kmus_.size(); ++k) {
+      std::cout << (k ? "," : "") << kmus_[k]->issued();
+    }
+    std::cout << std::endl;
+  }
 
   return exitcode;
 }
@@ -469,7 +494,7 @@ bool ProcessorImpl::mmu_fault_pending() const {
 
 void ProcessorImpl::forward_delegated_launch() {
 #ifdef VX_CFG_EXT_RASTER_ENABLE
-  if (kmu_->launch_delegated()) {
+  if (kmus_.at(0)->launch_delegated()) {
     for (auto& cluster : clusters_) {
       cluster->raster_core()->frame_kick();
     }
@@ -492,7 +517,7 @@ bool ProcessorImpl::cycle() {
   // kernel launch re-dispatches.
   if (!is_cycle_initialized_) {
     this->launch_reset();
-    kmu_->start();
+    for (auto& k : kmus_) k->start();
     this->forward_delegated_launch();
     is_cycle_initialized_ = true;
   }
@@ -505,7 +530,7 @@ int ProcessorImpl::dcr_write(uint32_t addr, uint32_t value) {
   // KMU DCRs route to the KMU and are not broadcast to cores.
   bool is_kmu_dcr = (addr >= VX_DCR_KMU_STATE_BEGIN && addr < VX_DCR_KMU_STATE_END);
   if (is_kmu_dcr) {
-    kmu_->dcr_write(addr, value);
+    for (auto& k : kmus_) k->dcr_write(addr, value); // host broadcasts the descriptor
     return 0;
   }
   if (addr == VX_DCR_BASE_CACHE_FLUSH) {
@@ -642,7 +667,7 @@ uint64_t Processor::cp_llc_size() const {
 }
 
 void Processor::start_kmu() {
-  impl_->kmu().start();
+  impl_->start_kmus();
 }
 
 bool Processor::any_running() const {

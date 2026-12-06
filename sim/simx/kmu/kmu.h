@@ -59,7 +59,11 @@ public:
   static constexpr uint32_t LAUNCH_CREDITS = VX_CFG_KMU_LAUNCH_CREDITS;
   static_assert(LAUNCH_CREDITS >= 1, "a core needs at least one launch credit");
 
-  Kmu(const SimContext& ctx, const char* name, uint32_t num_cores);
+  // chiplet_id / num_chiplets matter only when VX_CFG_CHIPLET_DISPATCH != 0:
+  // the KMU then walks the whole grid but issues only the CTA groups its
+  // chiplet owns (see VX_config.toml). Otherwise it issues every group.
+  Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
+      uint32_t chiplet_id = 0, uint32_t num_chiplets = 1);
 
   void dcr_write(uint32_t addr, uint32_t value);
 
@@ -81,6 +85,9 @@ public:
   // Distributor reuses it as the launch PC for injected fragment warps.
   uint64_t startup_pc() const { return PC_; }
 
+  // CTAs this KMU issued in the current launch (per-chiplet check).
+  uint64_t issued() const { return issued_; }
+
 protected:
   void on_reset();
   void on_tick();
@@ -90,6 +97,14 @@ private:
   // exhausted. The caller steers: a locked cluster's members all target the
   // owning core.
   bool next_cta(kmu_req_t* req, uint32_t core_id);
+
+  // Step the grid walk past one CTA. Returns true when that CTA completed a
+  // cluster group (group_idx_ has then moved on). Clears running_ at the end
+  // of the grid.
+  bool advance();
+
+  // Does this chiplet own CTA group `g`? Always true outside static mode.
+  bool owns(uint32_t g) const;
 
   uint64_t PC_;
   uint64_t entry_;
@@ -106,6 +121,12 @@ private:
   // when a message (cluster or standalone CTA) completes.
   uint32_t rr_ptr_;
   uint8_t  ctx_id_;
+  uint32_t chiplet_id_;
+  uint32_t num_chiplets_;
+  // Index of the CTA group (cluster) the walk is on, and the grid's total.
+  uint32_t group_idx_;
+  uint32_t total_groups_;
+  uint64_t issued_;
   // Nested counter: group_origin advances by cluster_dim per axis;
   // intra_offset walks within the cluster.
   uint32_t group_origin_[3];

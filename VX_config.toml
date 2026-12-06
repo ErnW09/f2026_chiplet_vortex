@@ -379,6 +379,14 @@ VX_CFG_KMU_LINK_LATENCY = 1
 # The buffer sits on the core side of the control link, so a deeper buffer
 # hides a longer link. 2 is stock Vortex.
 VX_CFG_KMU_LAUNCH_CREDITS = 2
+# Dispatch mode. 0: one central KMU feeds every core (monolithic, or the
+# coordinator when VX_CFG_KMU_LINK_LATENCY > 1). 1 and 2: local view. Every
+# cluster (chiplet) gets its own KMU with no control link on the launch path,
+# and a fixed rule decides which chiplet owns each CTA group, with no global
+# balancing. 1 = contiguous blocks (group g goes to chiplet g / ceil(G/C)),
+# 2 = interleaved (group g goes to chiplet g % C). A CTA group is one
+# cluster_dim cluster, so a cluster of CTAs is never split across chiplets.
+VX_CFG_CHIPLET_DISPATCH = 0
 
 [lmem]
 lmem_bytes_per_bank = 2048

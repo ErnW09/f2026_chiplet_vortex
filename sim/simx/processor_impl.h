@@ -56,7 +56,10 @@ public:
 
   PerfStats perf_stats() const;
 
-  Kmu& kmu()       { return *kmu_; }
+  Kmu& kmu()       { return *kmus_.at(0); }
+
+  // Arm every KMU (one per chiplet in local-view mode).
+  void start_kmus() { for (auto& k : kmus_) k->start(); }
 
   void set_mem_telemetry_hook(Memory::PreSendHook hook) {
     memsim_->set_pre_send_hook(std::move(hook));
@@ -101,7 +104,9 @@ private:
   // True once the device walker has latched a page fault.
   bool mmu_fault_pending() const;
 
-  Kmu::Ptr    kmu_;
+  // One KMU in monolithic/coordinator mode (VX_CFG_CHIPLET_DISPATCH == 0), one
+  // per cluster (chiplet) in local-view mode.
+  std::vector<Kmu::Ptr> kmus_;
   std::vector<Cluster::Ptr> clusters_;
   GbarUnit::Ptr gbar_unit_;     // device-level global barrier (multi-cluster)
   Memory::Ptr memsim_;

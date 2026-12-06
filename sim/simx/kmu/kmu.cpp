@@ -13,10 +13,12 @@
 
 #include "kmu.h"
 #include <cassert>
+#include <algorithm>
 
 using namespace vortex;
 
-Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores)
+Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
+         uint32_t chiplet_id, uint32_t num_chiplets)
   : SimObject<Kmu>(ctx, name)
   , bus_out(num_cores, this)
   // Room for every outstanding credit, so a long control link never holds a
@@ -31,6 +33,11 @@ Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores)
   , cta_id_(0)
   , rr_ptr_(0)
   , ctx_id_(0)
+  , chiplet_id_(chiplet_id)
+  , num_chiplets_(num_chiplets)
+  , group_idx_(0)
+  , total_groups_(0)
+  , issued_(0)
   , cluster_locked_(false)
   , cluster_core_(0)
   , inflight_(num_cores, 0)
@@ -54,6 +61,8 @@ void Kmu::on_reset() {
   // zero-initialized at construction.
   running_         = false;
   cta_id_          = 0;
+  group_idx_       = 0;
+  issued_          = 0;
   rr_ptr_          = 0;
   cluster_locked_  = false;
   cluster_core_    = 0;
@@ -100,6 +109,11 @@ void Kmu::start() {
   cluster_locked_ = false;
   if (running_) {
     cta_id_          = 0;
+    group_idx_       = 0;
+    issued_          = 0;
+    total_groups_    = (grid_dim_[0] / cluster_dim_[0])
+                     * (grid_dim_[1] / cluster_dim_[1])
+                     * (grid_dim_[2] / cluster_dim_[2]);
     group_origin_[0] = group_origin_[1] = group_origin_[2] = 0;
     intra_offset_[0] = intra_offset_[1] = intra_offset_[2] = 0;
     this->tick_wake();
@@ -128,6 +142,18 @@ void Kmu::on_tick() {
   // cycle — the launch bus carries a single beat. A lane is ready when its
   // transport has room and the core holds fewer than LAUNCH_CREDITS CTAs it
   // has not yet admitted.
+  // Local view: pass over the CTA groups another chiplet owns. The static
+  // rule is evaluated here with no message to anyone, so skipping costs no
+  // cycles and no link traffic.
+  if constexpr (VX_CFG_CHIPLET_DISPATCH != 0) {
+    if (!cluster_locked_) {
+      while (running_ && !this->owns(group_idx_)) {
+        while (running_ && !this->advance()) {}
+      }
+      if (!running_)
+        return;
+    }
+  }
   auto lane_ready = [&](uint32_t c) {
     return !bus_out.at(c).full() && inflight_[c] < LAUNCH_CREDITS;
   };
@@ -156,6 +182,20 @@ void Kmu::on_tick() {
   if (!cluster_locked_) {
     // Message complete: advance past the granted core.
     rr_ptr_ = (target + 1) % num_cores;
+  }
+}
+
+bool Kmu::owns(uint32_t g) const {
+  if constexpr (VX_CFG_CHIPLET_DISPATCH == 0) {
+    __unused (g);
+    return true;
+  } else if constexpr (VX_CFG_CHIPLET_DISPATCH == 1) {
+    // contiguous blocks: ceil(G/C) consecutive groups per chiplet
+    uint32_t chunk = std::max(1u, (total_groups_ + num_chiplets_ - 1) / num_chiplets_);
+    return (g / chunk) == chiplet_id_;
+  } else {
+    // interleaved: group g goes to chiplet g % C
+    return (g % num_chiplets_) == chiplet_id_;
   }
 }
 
@@ -207,8 +247,16 @@ bool Kmu::next_cta(kmu_req_t* req, uint32_t core_id) {
                           && (intra_offset_[1] == 0)
                           && (intra_offset_[2] == 0);
 
+  ++issued_;
+  this->advance();
+
+  return true;
+}
+
+bool Kmu::advance() {
   // Advance the intra-cluster offset first (fills the cluster), then the
   // group_origin in (X, Y, Z) order when the inner loop wraps.
+  bool group_done = false;
   ++cta_id_;
   bool intra_x_wrap = (intra_offset_[0] + 1 == cluster_dim_[0]);
   if (!intra_x_wrap) {
@@ -226,6 +274,8 @@ bool Kmu::next_cta(kmu_req_t* req, uint32_t core_id) {
       } else {
         intra_offset_[2] = 0;
         // Cluster complete — advance group_origin in (X, Y, Z) order.
+        group_done = true;
+        ++group_idx_;
         uint32_t ox = group_origin_[0] + cluster_dim_[0];
         if (ox == grid_dim_[0]) {
           group_origin_[0] = 0;
@@ -248,6 +298,5 @@ bool Kmu::next_cta(kmu_req_t* req, uint32_t core_id) {
       }
     }
   }
-
-  return true;
+  return group_done;
 }
