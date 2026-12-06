@@ -448,12 +448,20 @@ int ProcessorImpl::run() {
     std::cout << std::endl;
   }
 
+  if (!data_req_links_.empty()) {
+    std::cout << "DATALINK: clusters=" << VX_CFG_NUM_CLUSTERS
+              << ", ports_per_cluster=" << VX_CFG_L2_MEM_PORTS
+              << ", links=" << data_req_links_.size() << std::endl;
+  }
   // Per-link traffic for this launch. req kinds: rd (LD), wr (ST), amo, other.
   // rsp: read responses. Each pair is messages/bytes.
   for (uint32_t k = 0; k < data_req_links_.size(); ++k) {
     const auto& q = data_req_links_[k]->stats();
     const auto& r = data_rsp_links_[k]->stats();
+    // Links are created cluster-major, one per L2 memory port.
     std::cout << "DATALINK: link=" << k
+              << " cluster=" << (k / VX_CFG_L2_MEM_PORTS)
+              << " port=" << (k % VX_CFG_L2_MEM_PORTS)
               << " req_rd=" << q.msgs[0] << "/" << q.bytes[0]
               << " req_wr=" << q.msgs[1] << "/" << q.bytes[1]
               << " req_amo=" << q.msgs[2] << "/" << q.bytes[2]
