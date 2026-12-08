@@ -16,7 +16,9 @@
 #include "core.h"
 #include <VX_config.h>
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
+#include <sstream>
 
 using namespace vortex;
 
@@ -45,6 +47,7 @@ CtaDispatcher::CtaDispatcher(const SimContext& ctx, const char* name, Core* core
   , init_wait_(0)
   , cur_kernel_pc_(0)
   , cur_ctx_id_(0)
+  , trace_admit_(std::getenv("VORTEX_CTA_TRACE") != nullptr)
   , warp_init_lanes_(num_warps_)
 {
   thread_idx_[0] = thread_idx_[1] = thread_idx_[2] = 0;
@@ -203,6 +206,14 @@ uint32_t CtaDispatcher::step(const WarpMask& active_warps, uint32_t* wids, cta_w
     // the admission is reported back to the KMU's launch accounting.
     cta_ = next;
     bus_in.pop();
+    if (trace_admit_) {
+      // one write per line: cores may run on several worker threads
+      std::ostringstream line;
+      line << "CTATRACE: core=" << core_->id() << " ctx=" << uint32_t(cta_.ctx_id)
+           << " block=" << cta_.block_idx[0] << "," << cta_.block_idx[1] << "," << cta_.block_idx[2]
+           << "\n";
+      std::cout << line.str() << std::flush;
+    }
     // the lane's buffer offers the freed entry to the KMU next cycle
     credit_out.send(1, 0);
 

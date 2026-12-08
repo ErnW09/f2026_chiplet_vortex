@@ -405,24 +405,28 @@ VX_CFG_KERNEL_BOUNDARY = 0
 VX_CFG_LOCAL_BARRIER = 0
 VX_CFG_HOST_RTT = 2000
 # Dispatch mode. 0: one central KMU feeds every core (monolithic, or the
-# coordinator when VX_CFG_KMU_LINK_LATENCY > 1). 1 and 2: local view. Every
+# coordinator when VX_CFG_KMU_LINK_LATENCY > 1). 1, 2 and 4: local view. Every
 # cluster (chiplet) gets its own KMU with no control link on the launch path,
 # and a fixed rule decides which chiplet owns each CTA group, with no global
 # balancing. 1 = contiguous blocks (chiplet k of C owns groups
 # [floor(k*G/C), floor((k+1)*G/C)) of the G groups), 2 = interleaved (group g
-# goes to chiplet g % C). 3: chunk, then rebalance. One central KMU, over the
-# control link as in mode 0, gives each chiplet a base share (below) and lets
-# a chiplet that has run out of its own take from the end of another's pool.
-# A CTA group is one cluster_dim cluster, so a cluster of CTAs is never split
-# across chiplets.
+# goes to chiplet g % C), 4 = a dispatch table (the file named by the
+# simulator's VORTEX_DISPATCH_TABLE; format in sim/simx/kmu/dispatch_table.h)
+# gives each group its chiplet, and optionally its core, in issue order.
+# 3: chunk, then rebalance. One central KMU, over the control link as in mode
+# 0, gives each chiplet a base share (below) and lets a chiplet that has run
+# out of its own take from the end of another's pool. A CTA group is one
+# cluster_dim cluster, so a cluster of CTAs is never split across chiplets.
 VX_CFG_CHIPLET_DISPATCH = 0
-# Mode 3 only. Base share: 0 contiguous (as mode 1), 1 interleaved (as mode 2).
+# Mode 3 only. Base share: 0 contiguous (as mode 1), 1 interleaved (as mode 2),
+# 2 the dispatch table's entries for that chiplet, in table order (as mode 4).
 VX_CFG_REBALANCE_BASE = 0
 # Mode 3 only. Pool: the percentage (0-100) of each chiplet's share, taken from
-# its end in walk order and rounded to the nearest group, that other chiplets
-# may steal. A chiplet's cores take its own share in order; once none is left,
-# they take the last group of the pool with the most groups left. 0 is a static
-# split dealt by the coordinator; 100 is full work stealing.
+# its end in issue order and rounded to the nearest group, that other chiplets
+# may steal. A chiplet's cores take its own share in order (a core its pinned
+# entries first); once none is left, they take the last group of the pool with
+# the most groups left, whatever core it was pinned to. 0 is a static split
+# dealt by the coordinator; 100 is full work stealing.
 VX_CFG_REBALANCE_POOL = 25
 # Data link: the die-to-die path between each chiplet (cluster) and the shared
 # L3 (with per-chiplet memory, the path of a remote access), one lane for

@@ -149,6 +149,9 @@ private:
 
   Word      cur_kernel_pc_;
   uint8_t   cur_ctx_id_;
+  // VORTEX_CTA_TRACE set: print each admitted CTA with this core's id, so a
+  // run can be checked against a dispatch table's core pins.
+  bool      trace_admit_;
   // Which lanes of each warp slot have run the startup stub. Per LANE, not per
   // warp: the stub derives a lane's stack from its hart id, so a slot relaunched
   // with lanes it has not run before must run it again.

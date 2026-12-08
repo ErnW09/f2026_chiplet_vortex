@@ -12,15 +12,16 @@
 // limitations under the License.
 
 #include "kmu.h"
+#include "dispatch_table.h"
 #include <cassert>
 #include <algorithm>
 
 using namespace vortex;
 
-static_assert(VX_CFG_CHIPLET_DISPATCH >= 0 && VX_CFG_CHIPLET_DISPATCH <= 3,
-              "VX_CFG_CHIPLET_DISPATCH must be 0, 1, 2 or 3");
-static_assert(VX_CFG_REBALANCE_BASE == 0 || VX_CFG_REBALANCE_BASE == 1,
-              "VX_CFG_REBALANCE_BASE must be 0 or 1");
+static_assert(VX_CFG_CHIPLET_DISPATCH >= 0 && VX_CFG_CHIPLET_DISPATCH <= 4,
+              "VX_CFG_CHIPLET_DISPATCH must be 0, 1, 2, 3 or 4");
+static_assert(VX_CFG_REBALANCE_BASE >= 0 && VX_CFG_REBALANCE_BASE <= 2,
+              "VX_CFG_REBALANCE_BASE must be 0, 1 or 2");
 static_assert(VX_CFG_REBALANCE_POOL >= 0 && VX_CFG_REBALANCE_POOL <= 100,
               "VX_CFG_REBALANCE_POOL is a percentage");
 
@@ -55,9 +56,12 @@ Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
   , cluster_locked_(false)
   , cluster_core_(0)
   , inflight_(num_cores, 0)
-  , share_size_(num_chiplets, 0)
+  , share_(num_chiplets)
+  , share_done_(num_chiplets)
+  , own_pin_(num_chiplets)
+  , own_any_(num_chiplets)
+  , share_left_(num_chiplets, 0)
   , pool_size_(num_chiplets, 0)
-  , next_own_(num_chiplets, 0)
   , steal_end_(num_chiplets, 0)
   , rr_chiplet_(0)
   , rr_lane_(num_chiplets, 0)
@@ -65,6 +69,12 @@ Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
   , groups_issued_(0)
   , chiplet_ctas_(num_chiplets, 0)
   , chiplet_stolen_(num_chiplets, 0)
+  , table_(nullptr)
+  , launch_(0)
+  , table_entries_(0)
+  , table_pinned_(0)
+  , pin_q_(num_cores)
+  , table_groups_(0)
   , credits_rcvd_(0)
   , completed_(0)
   , completed_lane_(num_cores, 0)
@@ -106,7 +116,7 @@ void Kmu::on_reset() {
   group_origin_[0] = group_origin_[1] = group_origin_[2] = 0;
   intra_offset_[0] = intra_offset_[1] = intra_offset_[2] = 0;
   inflight_.assign(inflight_.size(), 0);
-  next_own_.assign(next_own_.size(), 0);
+  share_left_.assign(share_left_.size(), 0);
   steal_end_.assign(steal_end_.size(), 0);
   rr_chiplet_      = 0;
   rr_lane_.assign(rr_lane_.size(), 0);
@@ -170,28 +180,8 @@ void Kmu::start() {
                      * (grid_dim_[2] / cluster_dim_[2]);
     group_origin_[0] = group_origin_[1] = group_origin_[2] = 0;
     intra_offset_[0] = intra_offset_[1] = intra_offset_[2] = 0;
-    if constexpr (VX_CFG_CHIPLET_DISPATCH == 3) {
-      // A pool is its chiplet's share times the percentage, rounded to the
-      // nearest group (halves up).
-      for (uint32_t k = 0; k < num_chiplets_; ++k) {
-        uint32_t n;
-        if constexpr (VX_CFG_REBALANCE_BASE == 0) {
-          n = contiguous_begin(k + 1, total_groups_, num_chiplets_)
-            - contiguous_begin(k, total_groups_, num_chiplets_);
-        } else {
-          n = (total_groups_ > k) ? (total_groups_ - k - 1) / num_chiplets_ + 1 : 0;
-        }
-        share_size_[k] = n;
-        pool_size_[k]  = uint32_t((uint64_t(n) * VX_CFG_REBALANCE_POOL + 50) / 100);
-        next_own_[k]   = 0;
-        steal_end_[k]  = n;
-        rr_lane_[k]    = 0;
-      }
-      rr_chiplet_    = 0;
-      groups_issued_ = 0;
-      chiplet_ctas_.assign(num_chiplets_, 0);
-      chiplet_stolen_.assign(num_chiplets_, 0);
-      running_ = (total_groups_ != 0);
+    if constexpr (VX_CFG_CHIPLET_DISPATCH == 3 || VX_CFG_CHIPLET_DISPATCH == 4) {
+      this->load_shares();
     }
     if (running_)
       this->tick_wake();
@@ -242,6 +232,10 @@ void Kmu::on_tick() {
   }
   if constexpr (VX_CFG_CHIPLET_DISPATCH == 3) {
     this->tick_rebalance();
+    return;
+  }
+  if constexpr (VX_CFG_CHIPLET_DISPATCH == 4) {
+    this->tick_table();
     return;
   }
   // Steering: a locked cluster's remaining members stay with the owning core;
@@ -323,17 +317,23 @@ void Kmu::tick_rebalance() {
       target = cluster_core_;
     }
   } else {
+    // Without core pins every lane of a chiplet takes the same entry, so the
+    // first ready lane decides; with pins the next ready lane may still have
+    // one of its own.
     for (uint32_t i = 0; i < num_chiplets_ && target == num_cores; ++i) {
       uint32_t k = (rr_chiplet_ + i) % num_chiplets_;
       for (uint32_t j = 0; j < lanes_per_chiplet; ++j) {
-        uint32_t c = k * lanes_per_chiplet + (rr_lane_[k] + j) % lanes_per_chiplet;
+        uint32_t lane = (rr_lane_[k] + j) % lanes_per_chiplet;
+        uint32_t c = k * lanes_per_chiplet + lane;
         if (lane_ready(c)) {
           uint32_t g;
-          if (this->take_group(k, &g, &group_owner_)) {
+          if (this->take_group(k, lane, &g, &group_owner_)) {
             this->seek_group(g);
             target = c;
+            break;
           }
-          break;
+          if (table_pinned_ == 0)
+            break;
         }
       }
     }
@@ -361,19 +361,38 @@ void Kmu::tick_rebalance() {
   }
 }
 
-bool Kmu::take_group(uint32_t k, uint32_t* g, uint32_t* owner) {
-  if (next_own_[k] < steal_end_[k]) {
-    *owner = k;
-    *g = this->share_group(k, next_own_[k]++);
-    return true;
+bool Kmu::take_group(uint32_t k, uint32_t lane, uint32_t* g, uint32_t* owner) {
+  if (share_left_[k] != 0) {
+    // Own share: the lane's pinned entries first, then entries for any core.
+    // Entries taken by a thief are skipped.
+    for (auto* q : {&own_pin_[k][lane], &own_any_[k]}) {
+      while (!q->empty() && share_done_[k][q->front()]) {
+        q->pop_front();
+      }
+      if (!q->empty()) {
+        uint32_t j = q->front();
+        q->pop_front();
+        share_done_[k][j] = 1;
+        --share_left_[k];
+        *owner = k;
+        *g = share_[k][j];
+        return true;
+      }
+    }
+    // the rest of the chiplet's share is pinned to other lanes
+    return false;
   }
-  // Steal from the end of the pool with the most groups left (lowest id on a
-  // tie), so its owner keeps walking its share in order.
+  // Steal from the end of the pool with the most entries left (lowest id on a
+  // tie), so its owner keeps walking its share in order. A stolen entry loses
+  // its core pin.
   uint32_t victim = num_chiplets_;
   uint32_t most = 0;
   for (uint32_t v = 0; v < num_chiplets_; ++v) {
-    uint32_t pool_begin = std::max(next_own_[v], share_size_[v] - pool_size_[v]);
-    uint32_t left = (steal_end_[v] > pool_begin) ? steal_end_[v] - pool_begin : 0;
+    uint32_t pool_begin = share_[v].size() - pool_size_[v];
+    uint32_t left = 0;
+    for (uint32_t j = pool_begin; j < steal_end_[v]; ++j) {
+      left += share_done_[v][j] ? 0 : 1;
+    }
     if (left > most) {
       most = left;
       victim = v;
@@ -381,16 +400,140 @@ bool Kmu::take_group(uint32_t k, uint32_t* g, uint32_t* owner) {
   }
   if (victim == num_chiplets_)
     return false;
+  uint32_t j = steal_end_[victim];
+  do {
+    --j;
+  } while (share_done_[victim][j]);
+  steal_end_[victim] = j;
+  share_done_[victim][j] = 1;
+  --share_left_[victim];
   *owner = victim;
-  *g = this->share_group(victim, --steal_end_[victim]);
+  *g = share_[victim][j];
   return true;
 }
 
-uint32_t Kmu::share_group(uint32_t k, uint32_t j) const {
-  if constexpr (VX_CFG_REBALANCE_BASE == 0) {
-    return contiguous_begin(k, total_groups_, num_chiplets_) + j;
+void Kmu::load_shares() {
+  uint32_t lanes_per_chiplet = (VX_CFG_CHIPLET_DISPATCH == 3) ? bus_out.size() / num_chiplets_
+                                                               : bus_out.size();
+  const DispatchTable::Section* sec = nullptr;
+  if constexpr (VX_CFG_CHIPLET_DISPATCH == 4 || VX_CFG_REBALANCE_BASE == 2) {
+    assert(table_ != nullptr);
+    sec = &table_->section(launch_, grid_dim_, cluster_dim_, num_chiplets_, lanes_per_chiplet);
+    table_entries_ = sec->entries.size();
+    table_pinned_  = sec->pinned;
+  }
+  if constexpr (VX_CFG_CHIPLET_DISPATCH == 4) {
+    // This chiplet's entries, in table order: per-lane queues of pinned groups
+    // and one queue of groups for any lane.
+    for (auto& q : pin_q_) {
+      q.clear();
+    }
+    any_q_.clear();
+    table_groups_ = 0;
+    for (auto& e : sec->entries) {
+      if (e.chiplet != chiplet_id_)
+        continue;
+      if (e.core == DispatchTable::ANY_CORE) {
+        any_q_.push_back(e.group);
+      } else {
+        pin_q_.at(e.core).push_back(e.group);
+      }
+      ++table_groups_;
+    }
+    groups_issued_ = 0;
+    running_ = (table_groups_ != 0);
+    return;
+  }
+  // Mode 3: each chiplet's share in issue order. A pool is its share times the
+  // percentage, rounded to the nearest group (halves up).
+  for (uint32_t k = 0; k < num_chiplets_; ++k) {
+    share_[k].clear();
+    own_pin_[k].assign(lanes_per_chiplet, std::deque<uint32_t>());
+    own_any_[k].clear();
+  }
+  if constexpr (VX_CFG_REBALANCE_BASE == 2) {
+    for (auto& e : sec->entries) {
+      uint32_t j = share_[e.chiplet].size();
+      share_[e.chiplet].push_back(e.group);
+      if (e.core == DispatchTable::ANY_CORE) {
+        own_any_[e.chiplet].push_back(j);
+      } else {
+        own_pin_[e.chiplet][e.core].push_back(j);
+      }
+    }
   } else {
-    return k + j * num_chiplets_;
+    for (uint32_t k = 0; k < num_chiplets_; ++k) {
+      if constexpr (VX_CFG_REBALANCE_BASE == 0) {
+        for (uint32_t g = contiguous_begin(k, total_groups_, num_chiplets_);
+             g < contiguous_begin(k + 1, total_groups_, num_chiplets_); ++g) {
+          share_[k].push_back(g);
+        }
+      } else {
+        for (uint32_t g = k; g < total_groups_; g += num_chiplets_) {
+          share_[k].push_back(g);
+        }
+      }
+      for (uint32_t j = 0; j < share_[k].size(); ++j) {
+        own_any_[k].push_back(j);
+      }
+    }
+  }
+  for (uint32_t k = 0; k < num_chiplets_; ++k) {
+    uint32_t n = share_[k].size();
+    share_done_[k].assign(n, 0);
+    share_left_[k] = n;
+    pool_size_[k]  = uint32_t((uint64_t(n) * VX_CFG_REBALANCE_POOL + 50) / 100);
+    steal_end_[k]  = n;
+    rr_lane_[k]    = 0;
+  }
+  rr_chiplet_    = 0;
+  groups_issued_ = 0;
+  chiplet_ctas_.assign(num_chiplets_, 0);
+  chiplet_stolen_.assign(num_chiplets_, 0);
+  running_ = (total_groups_ != 0);
+}
+
+void Kmu::tick_table() {
+  // As the local view's walk: the next group goes to the nearest ready lane
+  // from the round-robin pointer, one CTA per cycle. A lane takes its own
+  // pinned entries first, then an entry for any core; a ready lane with
+  // neither passes, so a pinned entry never blocks another core's work.
+  uint32_t num_cores = bus_out.size();
+  auto lane_ready = [&](uint32_t c) {
+    return !bus_out.at(c).full() && inflight_[c] < LAUNCH_CREDITS;
+  };
+  uint32_t target = num_cores;
+  if (cluster_locked_) {
+    if (lane_ready(cluster_core_)) {
+      target = cluster_core_;
+    }
+  } else {
+    for (uint32_t i = 0; i < num_cores && target == num_cores; ++i) {
+      uint32_t c = (rr_ptr_ + i) % num_cores;
+      if (!lane_ready(c))
+        continue;
+      for (auto* q : {&pin_q_[c], &any_q_}) {
+        if (!q->empty()) {
+          this->seek_group(q->front());
+          q->pop_front();
+          target = c;
+          break;
+        }
+      }
+    }
+  }
+  if (target == num_cores)
+    return;
+  kmu_req_t req{};
+  bool sent = this->next_cta(&req, target);
+  assert(sent);
+  __unused (sent);
+  bus_out.at(target).send(req, 0);
+  ++inflight_[target];
+  if (!cluster_locked_) {
+    ++groups_issued_;
+    running_ = (groups_issued_ < table_groups_);
+    rr_ptr_ = (target + 1) % num_cores;
   }
 }
 

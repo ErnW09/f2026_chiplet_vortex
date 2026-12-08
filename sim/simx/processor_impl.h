@@ -18,6 +18,8 @@
 #include "constants.h"
 #include "cluster.h"
 #include "kmu.h"
+#include "dispatch_table.h"
+#include <memory>
 #include "bw_link.h"
 #include "mem_home.h"
 #include "gbar_unit.h"
@@ -61,7 +63,9 @@ public:
   Kmu& kmu()       { return *kmus_.at(0); }
 
   // Arm every KMU (one per chiplet in local-view mode).
-  void start_kmus() { for (auto& k : kmus_) k->start(); }
+  // Arm every KMU for the next launch: hand it the dispatch table (table
+  // modes) and the launch's index, then start it.
+  void start_kmus();
 
   void set_mem_telemetry_hook(Memory::PreSendHook hook) {
     for (auto& memsim : memsims_) {
@@ -127,8 +131,14 @@ private:
   BoundaryStats boundary_;
 
   // One KMU in monolithic/coordinator mode (VX_CFG_CHIPLET_DISPATCH 0 and 3),
-  // one per cluster (chiplet) in local-view mode (1 and 2).
+  // one per cluster (chiplet) in local-view mode (1, 2 and 4).
   std::vector<Kmu::Ptr> kmus_;
+
+  // The CTA dispatch table (VX_CFG_CHIPLET_DISPATCH=4, or 3 with
+  // VX_CFG_REBALANCE_BASE=2), from VORTEX_DISPATCH_TABLE; and the launches
+  // started so far in this run of the program.
+  std::unique_ptr<DispatchTable> dispatch_table_;
+  uint32_t launch_count_ = 0;
 
   // Die-to-die data link lanes, one request and one response path per cluster
   // memory port, each a series of link crossings: one to the hub L3, or a

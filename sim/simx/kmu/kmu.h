@@ -14,11 +14,14 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <vector>
 #include "types.h"
 #include "VX_types.h"
 
 namespace vortex {
+
+class DispatchTable;
 
 struct kmu_req_t {
   uint64_t PC;
@@ -66,12 +69,20 @@ public:
 
   // chiplet_id / num_chiplets matter only when VX_CFG_CHIPLET_DISPATCH != 0.
   // Modes 1 and 2: the KMU walks the whole grid but issues only the CTA
-  // groups its chiplet owns. Mode 3: the one central KMU's lanes are split
-  // evenly among num_chiplets, in order (see VX_config.toml).
+  // groups its chiplet owns. Mode 4: it issues its chiplet's entries of the
+  // dispatch table. Mode 3: the one central KMU's lanes are split evenly
+  // among num_chiplets, in order (see VX_config.toml).
   Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
       uint32_t chiplet_id = 0, uint32_t num_chiplets = 1);
 
   void dcr_write(uint32_t addr, uint32_t value);
+
+  // The dispatch table for the next start(), and that launch's index (mode 4,
+  // and mode 3 with VX_CFG_REBALANCE_BASE=2). Host context, like dcr_write.
+  void set_table(DispatchTable* table, uint32_t launch) {
+    table_  = table;
+    launch_ = launch;
+  }
 
   // Called by ProcessorImpl::run() to arm a kernel launch (host context,
   // between cycles).
@@ -98,6 +109,10 @@ public:
   // of those came from another chiplet's share.
   const std::vector<uint64_t>& chiplet_ctas() const { return chiplet_ctas_; }
   const std::vector<uint64_t>& chiplet_stolen() const { return chiplet_stolen_; }
+  // Table modes, current launch: the section's entries and how many of them
+  // name a core (all chiplets).
+  uint32_t table_entries() const { return table_entries_; }
+  uint32_t table_pinned() const { return table_pinned_; }
   // Kernel-boundary accounting for the current launch, counted only with
   // VX_CFG_KERNEL_BOUNDARY: credits and completions received (in total and
   // per lane), the latest retire cycle reported, and whether, and from which
@@ -131,12 +146,15 @@ private:
   // Mode 3: choose the target lane and the CTA group, and issue one CTA.
   void tick_rebalance();
 
-  // Mode 3: take the next CTA group for a core of chiplet k (its own share
-  // first, else the end of the fullest pool). False when there is none.
-  bool take_group(uint32_t k, uint32_t* g, uint32_t* owner);
+  // Mode 3: take the next CTA group for lane `lane` of chiplet k (its own
+  // share first, else the end of the fullest pool). False when there is none.
+  bool take_group(uint32_t k, uint32_t lane, uint32_t* g, uint32_t* owner);
 
-  // Group at position j of chiplet k's share, in walk order.
-  uint32_t share_group(uint32_t k, uint32_t j) const;
+  // Mode 4: issue the next table entry to a ready lane of this chiplet.
+  void tick_table();
+
+  // Build this launch's shares (mode 3) or queues (mode 4).
+  void load_shares();
 
   // Point the walk at the start of CTA group g (random access).
   void seek_group(uint32_t g);
@@ -173,12 +191,17 @@ private:
   uint32_t cluster_core_;
   // CTAs sent but not yet admitted by each core's dispatcher.
   std::vector<uint32_t> inflight_;
-  // Mode 3. A chiplet's share is positions [0, share_size) in walk order; the
-  // last pool_size of them may be stolen. The owner takes positions upward
-  // from next_own, thieves downward from steal_end.
-  std::vector<uint32_t> share_size_;
+  // Mode 3. Chiplet k's share is the list share_[k] of CTA groups in issue
+  // order; its last pool_size entries may be stolen. The owner takes its own
+  // entries from the front, a lane its pinned entries first (own_pin_[k][lane]
+  // and own_any_[k] hold positions in issue order); thieves take from the end,
+  // below steal_end. An entry is issued once (share_done_).
+  std::vector<std::vector<uint32_t>> share_;
+  std::vector<std::vector<uint8_t>> share_done_;
+  std::vector<std::vector<std::deque<uint32_t>>> own_pin_;
+  std::vector<std::deque<uint32_t>> own_any_;
+  std::vector<uint32_t> share_left_;
   std::vector<uint32_t> pool_size_;
-  std::vector<uint32_t> next_own_;
   std::vector<uint32_t> steal_end_;
   // Two-level round-robin: over chiplets, then over each chiplet's lanes.
   uint32_t rr_chiplet_;
@@ -188,6 +211,15 @@ private:
   uint32_t groups_issued_;
   std::vector<uint64_t> chiplet_ctas_;
   std::vector<uint64_t> chiplet_stolen_;
+  // Table modes: the table and this launch's index; mode 4's per-lane queues
+  // of pinned groups and its queue of groups for any core, in table order.
+  DispatchTable* table_;
+  uint32_t launch_;
+  uint32_t table_entries_;
+  uint32_t table_pinned_;
+  std::vector<std::deque<uint32_t>> pin_q_;
+  std::deque<uint32_t> any_q_;
+  uint32_t table_groups_;
   uint64_t credits_rcvd_;
   uint64_t completed_;
   std::vector<uint64_t> completed_lane_;
