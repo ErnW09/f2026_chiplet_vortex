@@ -122,6 +122,7 @@ private:
     uint64_t ctas = 0;
     uint64_t credits = 0;
     uint64_t completions = 0;
+    bool     complete = true;  // every KMU finished before the launch ended
   };
   BoundaryStats boundary_;
 

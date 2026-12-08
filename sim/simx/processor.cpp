@@ -775,10 +775,13 @@ void ProcessorImpl::end_kernel(uint64_t start_cycle) {
   uint64_t last_finish = 0;
   b.last_retire = 0;
   b.ctas = b.credits = b.completions = 0;
+  b.complete = true;
   for (auto& k : kmus_) {
     // a launch cut short by a page fault leaves KMUs unfinished
     if (k->finished()) {
       last_finish = std::max(last_finish, k->finish_cycle() - start_cycle);
+    } else {
+      b.complete = false;
     }
     if (k->completed() != 0) {
       b.last_retire = std::max(b.last_retire, k->last_retire() - start_cycle);
@@ -797,6 +800,11 @@ void ProcessorImpl::end_kernel(uint64_t start_cycle) {
     b.kernel_end = last_finish + VX_CFG_HOST_RTT;
   }
   b.drain_end = SimPlatform::instance().cycles() - start_cycle;
+  if (!b.complete) {
+    // The launch ended before the kernel did (a fault): there is no next
+    // kernel to wait for, so it ends where it stopped.
+    b.kernel_end = b.drain_end;
+  }
   // The cores sit idle until the next kernel could start.
   while (SimPlatform::instance().cycles() - start_cycle < b.kernel_end) {
     SimPlatform::instance().tick();
@@ -826,7 +834,12 @@ void ProcessorImpl::print_boundary() const {
             << ", last_retire=" << b.last_retire
             << ", kernel_end=" << b.kernel_end
             << ", drain_end=" << b.drain_end
-            << ", boundary_cycles=" << (b.kernel_end - b.last_retire) << std::endl;
+            << ", boundary_cycles="
+            << ((b.complete && b.kernel_end > b.last_retire) ? b.kernel_end - b.last_retire : 0);
+  if (!b.complete) {
+    std::cout << ", incomplete=1";
+  }
+  std::cout << std::endl;
   std::cout << "CTRLLINK: cta=" << (b.local_view ? 0 : b.ctas)
             << ", credit=" << (b.local_view ? 0 : b.credits)
             << ", completion=" << (b.local_view ? 0 : b.completions)
