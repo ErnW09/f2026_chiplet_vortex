@@ -1816,6 +1816,7 @@ private:
       fill.tag     = bank_req.mshr_id;
       fill.hart_id = bank_req.hart_id;
       fill.uuid    = bank_req.uuid;
+      fill.flags.fetch = bank_req.flags.fetch;
       this->send_mem_req(fill);
       DT(3, this->name() << " refetch-req: " << fill);
       ++pending_fill_reqs_;
@@ -1868,6 +1869,7 @@ private:
           fill.tag     = mshr_id;
           fill.hart_id = bank_req.hart_id;
           fill.uuid    = bank_req.uuid;
+          fill.flags.fetch = bank_req.flags.fetch;
           this->send_mem_req(fill);
           ++pending_fill_reqs_;
         }
@@ -2120,6 +2122,8 @@ private:
             fill.tag   = mshr_id; // routes the fill response back here
             fill.hart_id   = bank_req.hart_id;
             fill.uuid  = bank_req.uuid;
+            // a fetch miss's fill stays a fetch, so memory can tell code from data
+            fill.flags.fetch = bank_req.flags.fetch;
             this->send_mem_req(fill);
             DT(3, this->name() << " fill-req: " << fill);
             ++pending_fill_reqs_;

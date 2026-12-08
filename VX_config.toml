@@ -409,10 +409,16 @@ VX_CFG_DATA_LINK_HEADER = 8
 # data link REMOTE_HOPS times each way, a local one costs no link at all.
 VX_CFG_CHIPLET_MEMORY = 0
 # Page placement with per-chiplet memory. 0: interleaved, page p is homed at
-# p % NUM_CLUSTERS. 1: first touch, a page is homed at the chiplet that first
-# references it from its L2 during a kernel, and stays there; host DMA does
-# not place pages.
+# p % NUM_CLUSTERS. 1: first touch, a page is homed at the chiplet whose L2
+# data request for it reaches memory first during a kernel, and stays there.
+# Neither host DMA nor instruction fetches place pages: a page first
+# referenced by a fetch is interleaved.
 VX_CFG_MEM_PLACEMENT = 0
+# First touch: when several chiplets' first data requests for a page reach
+# memory in the same cycle, the page goes to one of them picked by a hash of
+# the page number and this seed. Vary it to measure how much a result owes to
+# those ties.
+VX_CFG_MEM_TIE_SEED = 0
 # Placement granule in bytes: a power of two, at least VX_CFG_MEM_BLOCK_SIZE.
 VX_CFG_MEM_PAGE_SIZE = 4096
 # Data-link crossings each way for a remote access: 2 routes through the hub,

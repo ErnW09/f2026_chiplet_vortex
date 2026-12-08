@@ -235,7 +235,7 @@ ProcessorImpl::ProcessorImpl()
       SimPlatform::LaunchKeepScope keep(CP_ON_L3 != 0);
       mem_router_ = MemHomeRouter::Create("mem-router", MemHomeRouter::Config{
         MEM_PARTITIONS, VX_CFG_L2_MEM_PORTS, CP_ON_L3 != 0, first_touch,
-        log2ceil(VX_CFG_MEM_PAGE_SIZE), data_link});
+        log2ceil(VX_CFG_MEM_PAGE_SIZE), data_link, VX_CFG_MEM_TIE_SEED});
     }
     if constexpr (data_link) {
       for (uint32_t k = 0; k < mem_lanes; ++k) {
@@ -641,7 +641,8 @@ int ProcessorImpl::run() {
               << ", placement=" << ((VX_CFG_MEM_PLACEMENT == 1) ? "first-touch" : "interleaved")
               << ", page_size=" << VX_CFG_MEM_PAGE_SIZE
               << ", remote_hops=" << VX_CFG_MEM_REMOTE_HOPS
-              << ", partitions=" << MEM_PARTITIONS << std::endl;
+              << ", partitions=" << MEM_PARTITIONS
+              << ", tie_seed=" << VX_CFG_MEM_TIE_SEED << std::endl;
     const auto& stats = mem_router_->stats();
     for (uint32_t k = 0; k < stats.size(); ++k) {
       const auto& s = stats[k];

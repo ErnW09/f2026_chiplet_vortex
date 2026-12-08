@@ -86,6 +86,7 @@ public:
     bool     first_touch;  // placement: first touch, else interleaved
     uint32_t page_bits;
     bool     remote_path;  // remote requests cross a data link
+    uint64_t tie_seed;     // first touch: picks among chiplets that reach a page together
   };
 
   struct ChipletStats {
@@ -156,12 +157,8 @@ protected:
         remote_home_.at(k).pop_front();
       }
     }
-    // Lanes reach memory in parallel; the order they are served in a cycle only
-    // decides which chiplet places a page two of them first reference in the
-    // same cycle, so it rotates and no chiplet wins every tie.
-    uint32_t first = uint32_t(SimPlatform::instance().cycles() % lanes_);
-    for (uint32_t n = 0; n < lanes_; ++n) {
-      uint32_t k = (first + n) % lanes_;
+    this->place_new_pages();
+    for (uint32_t k = 0; k < lanes_; ++k) {
       auto& in = ReqIn.at(k);
       if (in.empty()) {
         continue;
@@ -216,25 +213,78 @@ private:
     return true;
   }
 
-  // A chiplet's request: the first reference to a page places it.
+  static uint64_t mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+  }
+
+  // Rendezvous hashing: each contender scores the page and the highest score
+  // wins, so the winner depends on the page, the seed and who contends, never
+  // on the cycle or the order the lanes are visited in.
+  uint32_t tie_winner(uint64_t page, uint64_t chiplets) const {
+    uint64_t key = mix64(page ^ mix64(config_.tie_seed));
+    uint32_t winner = 0;
+    uint64_t best = 0;
+    bool any = false;
+    for (uint32_t c = 0; c < config_.partitions; ++c) {
+      if ((chiplets >> c) & 1) {
+        uint64_t score = mix64(key ^ c);
+        if (!any || score > best) {
+          winner = c;
+          best = score;
+          any = true;
+        }
+      }
+    }
+    return winner;
+  }
+
+  // Places every page first referenced by a chiplet request now at a lane head.
+  // Under first touch the chiplets whose data requests reach the router
+  // together contend for it; a page only instruction fetches reference so far
+  // is interleaved, so code a chiplet fetched sooner gives it no head start.
+  void place_new_pages() {
+    contenders_.clear();
+    for (uint32_t k = 0; k < config_.partitions * config_.ports; ++k) {
+      auto& in = ReqIn.at(k);
+      if (in.empty() || in.peek().flags.flush) {
+        continue;
+      }
+      const auto& req = in.peek();
+      uint64_t page = this->page_of(req.addr);
+      if (home_.count(page) != 0) {
+        continue;
+      }
+      auto it = std::find_if(contenders_.begin(), contenders_.end(),
+                             [page](const Contention& c) { return c.page == page; });
+      if (it == contenders_.end()) {
+        it = contenders_.insert(contenders_.end(), Contention{page, 0});
+      }
+      if (!req.flags.fetch) {
+        it->chiplets |= 1ull << (k / config_.ports);
+      }
+    }
+    for (const auto& c : contenders_) {
+      uint32_t home = (config_.first_touch && c.chiplets != 0)
+                    ? this->tie_winner(c.page, c.chiplets)
+                    : interleave_.home(c.page << config_.page_bits);
+      home_.emplace(c.page, home);
+      ++stats_.at(home).pages;
+    }
+  }
+
+  // A chiplet's request, to the home its page was given on arrival.
   bool route(uint32_t lane, const MemReq& req) {
     uint32_t chiplet = lane / config_.ports;
-    uint64_t page = this->page_of(req.addr);
-    auto it = home_.find(page);
-    bool placed = (it != home_.end());
-    uint32_t home = placed ? it->second
-                  : config_.first_touch ? chiplet
-                  : interleave_.home(req.addr);
+    uint32_t home = home_.at(this->page_of(req.addr));
     bool remote = (home != chiplet);
     MemReq out(req);
     out.addr = this->home_addr(req.addr);
     out.tag = home_tag(req.tag, false);
     if (!this->send(lane, home, remote, out)) {
       return false;
-    }
-    if (!placed) {
-      home_.emplace(page, home);
-      ++stats_.at(home).pages;
     }
     auto& s = stats_.at(chiplet);
     if (req.op == MemOp::LD) {
@@ -297,10 +347,16 @@ private:
     return true;
   }
 
+  struct Contention {
+    uint64_t page;
+    uint64_t chiplets;  // chiplets whose data requests for the page arrived together
+  };
+
   Config config_;
   uint32_t lanes_;
   PageInterleave interleave_;
   std::unordered_map<uint64_t, uint32_t> home_;    // page -> home, once referenced by a chiplet
+  std::vector<Contention> contenders_;             // this cycle's unplaced pages
   std::vector<std::deque<uint32_t>> remote_home_;  // per lane, the homes of its requests on the remote path
   std::vector<uint64_t> token_sent_;               // per lane, partitions holding a copy of its head token
   std::vector<ChipletStats> stats_;
