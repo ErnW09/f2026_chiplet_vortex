@@ -51,6 +51,7 @@ public:
     uint32_t launch;        // first launch it applies to
     uint32_t line;          // its 'launch' line, 0 for the implicit section
     bool     has_grid;
+    uint32_t grid_line;
     uint32_t grid[3];
     std::vector<Entry> entries;
     uint32_t pinned;        // entries with a core

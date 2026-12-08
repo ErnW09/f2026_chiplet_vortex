@@ -62,11 +62,11 @@ DispatchTable::DispatchTable(const std::string& path)
         this->fail(line_no, "launch sections must be in increasing order");
       if (!sections_.empty() && sections_.back().line == 0)
         this->fail(line_no, "entries before the first 'launch' line");
-      sections_.push_back(Section{i, line_no, false, {0, 0, 0}, {}, 0});
+      sections_.push_back(Section{i, line_no, false, 0, {0, 0, 0}, {}, 0});
       continue;
     }
     if (sections_.empty())
-      sections_.push_back(Section{0, 0, false, {0, 0, 0}, {}, 0});
+      sections_.push_back(Section{0, 0, false, 0, {0, 0, 0}, {}, 0});
     auto& sec = sections_.back();
     if (tok[0] == "grid") {
       if (tok.size() != 4 || !parse_u32(tok[1], &sec.grid[0])
@@ -74,7 +74,8 @@ DispatchTable::DispatchTable(const std::string& path)
         this->fail(line_no, "expected 'grid <x> <y> <z>'");
       if (sec.has_grid || !sec.entries.empty())
         this->fail(line_no, "'grid' must come once, before the section's entries");
-      sec.has_grid = true;
+      sec.has_grid  = true;
+      sec.grid_line = line_no;
       continue;
     }
     Entry e{0, 0, ANY_CORE, line_no};
@@ -109,11 +110,15 @@ const DispatchTable::Section& DispatchTable::section(uint32_t launch,
   }
   if (checked_launch_ == launch)
     return *sec;
+  // A section-wide mismatch is reported at the section's 'launch' line, or
+  // for the implicit section at its grid line or first entry.
   uint32_t where = sec->line;
+  if (where == 0)
+    where = sec->has_grid ? sec->grid_line : (sec->entries.empty() ? 0 : sec->entries.front().line);
   if (sec->has_grid) {
     for (uint32_t d = 0; d < 3; ++d) {
       if (sec->grid[d] != grid_dim[d]) {
-        this->fail(where, "section made for grid " + std::to_string(sec->grid[0]) + "x"
+        this->fail(sec->grid_line, "section made for grid " + std::to_string(sec->grid[0]) + "x"
                    + std::to_string(sec->grid[1]) + "x" + std::to_string(sec->grid[2])
                    + ", launch " + std::to_string(launch) + " has grid "
                    + std::to_string(grid_dim[0]) + "x" + std::to_string(grid_dim[1])
@@ -124,11 +129,6 @@ const DispatchTable::Section& DispatchTable::section(uint32_t launch,
   uint64_t groups = 1;
   for (uint32_t d = 0; d < 3; ++d) {
     groups *= (cluster_dim[d] != 0) ? grid_dim[d] / cluster_dim[d] : 0;
-  }
-  if (sec->entries.size() != groups) {
-    this->fail(where, "section has " + std::to_string(sec->entries.size())
-               + " entries, launch " + std::to_string(launch) + " has "
-               + std::to_string(groups) + " CTA groups");
   }
   std::vector<uint32_t> seen(groups, 0);
   for (auto& e : sec->entries) {
@@ -147,8 +147,19 @@ const DispatchTable::Section& DispatchTable::section(uint32_t launch,
     }
     if (e.core != ANY_CORE && uint32_t(e.core) >= cores_per_chiplet) {
       this->fail(e.line, "core " + std::to_string(e.core) + " out of range (a chiplet has "
-                 + std::to_string(cores_per_chiplet) + " cores)");
+                 + std::to_string(cores_per_chiplet) + (cores_per_chiplet == 1 ? " core)" : " cores)"));
     }
+  }
+  // every entry is a distinct group in range, so any shortfall is missing groups
+  if (sec->entries.size() != groups) {
+    uint32_t missing = 0;
+    while (seen[missing] != 0) {
+      ++missing;
+    }
+    this->fail(where, "section has " + std::to_string(sec->entries.size())
+               + " entries, launch " + std::to_string(launch) + " has "
+               + std::to_string(groups) + " CTA groups (group " + std::to_string(missing)
+               + " is missing)");
   }
   checked_launch_ = launch;
   return *sec;
