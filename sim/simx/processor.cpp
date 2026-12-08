@@ -656,6 +656,11 @@ int ProcessorImpl::run() {
     uint64_t busy = core_busy(i) - busy_start[i];
     idle_cycles += (wall_cycles > busy) ? (wall_cycles - busy) : 0;
   }
+  // The launch report (LAUNCH, BOUNDARY, CTRLLINK, DATALINK, MEMHOME lines)
+  // is always plain decimal: the host program shares std::cout and may have
+  // left it in hex. Its own formatting is restored after the report.
+  const auto report_flags = std::cout.flags();
+  std::cout.flags(std::ios_base::dec);
   std::cout << "LAUNCH: wall_cycles=" << wall_cycles
             << ", core_idle_cycles=" << idle_cycles
             << ", cores=" << total_cores << std::endl;
@@ -728,11 +733,9 @@ int ProcessorImpl::run() {
   }
 
   // Per-chiplet memory: this launch's requests from each chiplet's L2 by the
-  // home of their page, and the pages homed at each chiplet so far. Always
-  // decimal: the host program shares std::cout and may have left it in hex.
+  // home of their page, and the pages homed at each chiplet so far.
   if constexpr (VX_CFG_CHIPLET_MEMORY != 0) {
-    auto flags = std::cout.flags();
-    std::cout << std::dec << "MEMHOME: mode=per-chiplet"
+    std::cout << "MEMHOME: mode=per-chiplet"
               << ", placement=" << ((VX_CFG_MEM_PLACEMENT == 1) ? "first-touch" : "interleaved")
               << ", page_size=" << VX_CFG_MEM_PAGE_SIZE
               << ", remote_hops=" << VX_CFG_MEM_REMOTE_HOPS
@@ -749,8 +752,8 @@ int ProcessorImpl::run() {
                 << " remote_rd=" << s.remote_rd
                 << " remote_wr=" << s.remote_wr << std::endl;
     }
-    std::cout.flags(flags);
   }
+  std::cout.flags(report_flags);
 
   return exitcode;
 }
@@ -808,7 +811,8 @@ void ProcessorImpl::print_boundary() const {
   // descriptor. Local view: launch lanes, credits and completions are on-die,
   // the descriptor goes once to each chiplet, and the barrier sends a done and
   // a go per chiplet through the hub (or the host interface on the hub), or a
-  // done from each chiplet to each other chiplet over direct links.
+  // done from each chiplet to each other chiplet over direct links. Part of
+  // run()'s launch report, which prints in decimal.
   const auto& b = boundary_;
   uint64_t C = kmus_.size();
   uint64_t barrier = 0;
@@ -818,8 +822,7 @@ void ProcessorImpl::print_boundary() const {
   const char* mode = !b.local_view ? "coordinator"
                    : (VX_CFG_LOCAL_BARRIER == 0) ? "hub"
                    : (VX_CFG_LOCAL_BARRIER == 1) ? "direct" : "host";
-  auto flags = std::cout.flags();
-  std::cout << std::dec << "BOUNDARY: mode=" << mode
+  std::cout << "BOUNDARY: mode=" << mode
             << ", last_retire=" << b.last_retire
             << ", kernel_end=" << b.kernel_end
             << ", drain_end=" << b.drain_end
@@ -829,7 +832,6 @@ void ProcessorImpl::print_boundary() const {
             << ", completion=" << (b.local_view ? 0 : b.completions)
             << ", barrier=" << barrier
             << ", descriptor=" << (b.local_view ? C : 0) << std::endl;
-  std::cout.flags(flags);
 }
 
 void ProcessorImpl::cp_mem_write(uint64_t addr, const void* src, uint64_t size, bool noalloc) {
