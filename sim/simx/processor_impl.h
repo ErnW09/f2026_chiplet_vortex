@@ -108,6 +108,23 @@ private:
   // True once the device walker has latched a page fault.
   bool mmu_fault_pending() const;
 
+  // Kernel boundary (VX_CFG_KERNEL_BOUNDARY): every KMU has finished; extend
+  // the launch to the cycle the next kernel could start; report it.
+  bool kmus_finished() const;
+  void end_kernel(uint64_t start_cycle);
+  void print_boundary() const;
+
+  struct BoundaryStats {
+    bool     local_view = false;
+    uint64_t last_retire = 0;
+    uint64_t kernel_end = 0;
+    uint64_t drain_end = 0;
+    uint64_t ctas = 0;
+    uint64_t credits = 0;
+    uint64_t completions = 0;
+  };
+  BoundaryStats boundary_;
+
   // One KMU in monolithic/coordinator mode (VX_CFG_CHIPLET_DISPATCH == 0), one
   // per cluster (chiplet) in local-view mode.
   std::vector<Kmu::Ptr> kmus_;

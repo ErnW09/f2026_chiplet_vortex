@@ -227,6 +227,30 @@ ProcessorImpl::ProcessorImpl()
     }
   }
 
+  boundary_.local_view = static_dispatch;
+  // Completion returns, wired like the credit returns: across the control link
+  // to a central KMU, the stock on-die crossing to a chiplet's own KMU.
+  if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
+    for (uint32_t i = 0; i < total_cores; ++i) {
+      auto* core = clusters_.at(i / cores_per_cluster)->get_core(i % cores_per_cluster);
+      snprintf(sname, 100, "kmu-done%d", i);
+      RegSlice<uint64_t>::Ptr dslice;
+      {
+        SimPlatform::DomainScope core_scope(core);
+        dslice = RegSlice<uint64_t>::Create(sname, 1);
+      }
+      core->scheduler().cta_dispatcher()->done_out.bind(&dslice->In);
+      if constexpr (ctrl_link_extra != 0) {
+        snprintf(sname, 100, "kmu-link-done%d", i);
+        auto link = DelayBuffer<uint64_t>::Create(sname, ctrl_link_extra);
+        dslice->Out.bind(&link->In);
+        link->Out.bind(&kmu_of(i)->done_in.at(kmu_lane(i)));
+      } else {
+        dslice->Out.bind(&kmu_of(i)->done_in.at(kmu_lane(i)));
+      }
+    }
+  }
+
   // Per-chiplet memory routes every request to its page's home partition. The
   // router ticks after the clusters' L2s and before the partitions, so a local
   // request reaches its partition on the cycle it would reach a wired L3.
@@ -581,8 +605,14 @@ int ProcessorImpl::run() {
     // state (and any in-flight cache→memory writethrough) shows up in
     // idle(), as do launch-lane CTAs and barrier hops between domains.
     done = (!any_running || faulted) && SimPlatform::instance().idle();
+    if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
+      done = done && (faulted || this->kmus_finished());
+    }
     perf_mem_latency_ += perf_mem_pending_reads_;
   } while (!done);
+  if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
+    this->end_kernel(start_cycle);
+  }
 
   uint64_t wall_cycles = SimPlatform::instance().cycles() - start_cycle;
   uint64_t idle_cycles = 0;
@@ -600,6 +630,9 @@ int ProcessorImpl::run() {
       std::cout << (k ? "," : "") << kmus_[k]->issued();
     }
     std::cout << std::endl;
+  }
+  if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
+    this->print_boundary();
   }
 
   if (!data_req_links_.empty()) {
@@ -659,6 +692,83 @@ int ProcessorImpl::run() {
   }
 
   return exitcode;
+}
+
+bool ProcessorImpl::kmus_finished() const {
+  for (auto& k : kmus_) {
+    if (!k->finished())
+      return false;
+  }
+  return true;
+}
+
+void ProcessorImpl::end_kernel(uint64_t start_cycle) {
+  // The barrier between local-view chiplets is computed from the cycle each
+  // KMU finished, not sent as messages: it is one message per chiplet with
+  // nothing to contend with. Cycles count from the launch's start.
+  constexpr uint64_t L = VX_CFG_KMU_LINK_LATENCY;
+  auto& b = boundary_;
+  uint64_t last_finish = 0;
+  b.last_retire = 0;
+  b.ctas = b.credits = b.completions = 0;
+  for (auto& k : kmus_) {
+    // a launch cut short by a page fault leaves KMUs unfinished
+    if (k->finished()) {
+      last_finish = std::max(last_finish, k->finish_cycle() - start_cycle);
+    }
+    if (k->completed() != 0) {
+      b.last_retire = std::max(b.last_retire, k->last_retire() - start_cycle);
+    }
+    b.ctas        += k->issued();
+    b.credits     += k->credits_received();
+    b.completions += k->completed();
+  }
+  if (!b.local_view) {
+    b.kernel_end = last_finish;
+  } else if constexpr (VX_CFG_LOCAL_BARRIER == 0) {
+    b.kernel_end = last_finish + 2 * L;
+  } else if constexpr (VX_CFG_LOCAL_BARRIER == 1) {
+    b.kernel_end = last_finish + L;
+  } else {
+    b.kernel_end = last_finish + VX_CFG_HOST_RTT;
+  }
+  b.drain_end = SimPlatform::instance().cycles() - start_cycle;
+  // The cores sit idle until the next kernel could start.
+  while (SimPlatform::instance().cycles() - start_cycle < b.kernel_end) {
+    SimPlatform::instance().tick();
+  }
+}
+
+void ProcessorImpl::print_boundary() const {
+  static_assert(VX_CFG_LOCAL_BARRIER >= 0 && VX_CFG_LOCAL_BARRIER <= 2, "VX_CFG_LOCAL_BARRIER is 0, 1 or 2");
+  // Die-to-die control messages of this launch, each counted once per
+  // crossing; a message that stays on its die counts 0. Central KMU: every
+  // CTA, credit and completion crosses; its CTA message carries the whole
+  // descriptor. Local view: launch lanes, credits and completions are on-die,
+  // the descriptor goes once to each chiplet, and the barrier sends a done and
+  // a go per chiplet through the hub (or the host interface on the hub), or a
+  // done from each chiplet to each other chiplet over direct links.
+  const auto& b = boundary_;
+  uint64_t C = kmus_.size();
+  uint64_t barrier = 0;
+  if (b.local_view) {
+    barrier = (VX_CFG_LOCAL_BARRIER == 1) ? C * (C - 1) : 2 * C;
+  }
+  const char* mode = !b.local_view ? "coordinator"
+                   : (VX_CFG_LOCAL_BARRIER == 0) ? "hub"
+                   : (VX_CFG_LOCAL_BARRIER == 1) ? "direct" : "host";
+  auto flags = std::cout.flags();
+  std::cout << std::dec << "BOUNDARY: mode=" << mode
+            << ", last_retire=" << b.last_retire
+            << ", kernel_end=" << b.kernel_end
+            << ", drain_end=" << b.drain_end
+            << ", boundary_cycles=" << (b.kernel_end - b.last_retire) << std::endl;
+  std::cout << "CTRLLINK: cta=" << (b.local_view ? 0 : b.ctas)
+            << ", credit=" << (b.local_view ? 0 : b.credits)
+            << ", completion=" << (b.local_view ? 0 : b.completions)
+            << ", barrier=" << barrier
+            << ", descriptor=" << (b.local_view ? C : 0) << std::endl;
+  std::cout.flags(flags);
 }
 
 void ProcessorImpl::cp_mem_write(uint64_t addr, const void* src, uint64_t size, bool noalloc) {

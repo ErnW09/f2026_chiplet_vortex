@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <vector>
+#include <deque>
 #include "types.h"
 #include "kmu.h"
 
@@ -55,6 +56,10 @@ public:
   // Credit return to the KMU: one message per admitted CTA, so launch pacing
   // rests on explicit slot accounting rather than transport back-pressure.
   SimChannel<uint8_t> credit_out;
+
+  // Completion to the KMU (VX_CFG_KERNEL_BOUNDARY): one message per CTA when
+  // the retirement of its last warp lands, carrying that cycle.
+  SimChannel<uint64_t> done_out;
 
   CtaDispatcher(const SimContext& ctx, const char* name, Core* core);
   ~CtaDispatcher();
@@ -113,6 +118,8 @@ private:
   std::vector<uint32_t> slot_rem_warps_;  // remaining active warps; slot free when 0
   // Warp retirements on their way to the slot table: {slot, cycle it lands}.
   std::vector<std::pair<uint32_t, uint64_t>> retiring_;
+  // Completions waiting for room on done_out, oldest first.
+  std::deque<uint64_t> done_pending_;
   // Reverse lookup: wid → slot index
   std::vector<uint32_t> wid_to_slot_;
   uint32_t  tail_slot_;   // next slot to allocate (round-robin over usable slots)

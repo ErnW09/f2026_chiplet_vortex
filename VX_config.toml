@@ -382,6 +382,22 @@ VX_CFG_KMU_LINK_LATENCY = 1
 # The buffer sits on the core side of the control link, so a deeper buffer
 # hides a longer link. 2 is stock Vortex.
 VX_CFG_KMU_LAUNCH_CREDITS = 2
+# Kernel boundary. 0: a launch ends when the platform is idle, and learning
+# that the kernel is done costs nothing. 1: each CTA's last warp retiring sends
+# a completion message to its KMU (over the control link to a central KMU,
+# on-die in local view), and the launch's wall clock runs to the cycle the next
+# kernel could start dispatching, or to the end of the memory drain if later.
+# A central KMU's kernel ends when it has received its last completion. In
+# local view every chiplet's KMU must first learn that all have finished:
+# LOCAL_BARRIER 0 sends each chiplet's "done" to the hub and a "go" back
+# (2 crossings of VX_CFG_KMU_LINK_LATENCY), 1 uses direct chiplet-to-chiplet
+# links (1 crossing), 2 is a round trip to the host of HOST_RTT cycles
+# (2000 = 5 us at 400 MHz). LOCAL_BARRIER and HOST_RTT apply to local view
+# only, where the launch lanes stay on-die and VX_CFG_KMU_LINK_LATENCY is used
+# for the barrier alone. Each launch then prints BOUNDARY and CTRLLINK lines.
+VX_CFG_KERNEL_BOUNDARY = 0
+VX_CFG_LOCAL_BARRIER = 0
+VX_CFG_HOST_RTT = 2000
 # Dispatch mode. 0: one central KMU feeds every core (monolithic, or the
 # coordinator when VX_CFG_KMU_LINK_LATENCY > 1). 1 and 2: local view. Every
 # cluster (chiplet) gets its own KMU with no control link on the launch path,
