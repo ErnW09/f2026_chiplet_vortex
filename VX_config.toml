@@ -386,9 +386,10 @@ VX_CFG_KMU_LAUNCH_CREDITS = 2
 # coordinator when VX_CFG_KMU_LINK_LATENCY > 1). 1 and 2: local view. Every
 # cluster (chiplet) gets its own KMU with no control link on the launch path,
 # and a fixed rule decides which chiplet owns each CTA group, with no global
-# balancing. 1 = contiguous blocks (group g goes to chiplet g / ceil(G/C)),
-# 2 = interleaved (group g goes to chiplet g % C). A CTA group is one
-# cluster_dim cluster, so a cluster of CTAs is never split across chiplets.
+# balancing. 1 = contiguous blocks (chiplet k of C owns groups
+# [floor(k*G/C), floor((k+1)*G/C)) of the G groups), 2 = interleaved (group g
+# goes to chiplet g % C). A CTA group is one cluster_dim cluster, so a cluster
+# of CTAs is never split across chiplets.
 VX_CFG_CHIPLET_DISPATCH = 0
 # Data link: the die-to-die path between each chiplet (cluster) and the shared
 # L3 (with per-chiplet memory, the path of a remote access), one lane for

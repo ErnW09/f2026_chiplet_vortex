@@ -17,6 +17,12 @@
 
 using namespace vortex;
 
+// Balanced contiguous split: chiplet k of C owns groups
+// [floor(k*G/C), floor((k+1)*G/C)), so share sizes differ by at most one.
+static uint32_t contiguous_begin(uint32_t k, uint32_t num_groups, uint32_t num_chiplets) {
+  return uint32_t((uint64_t(k) * num_groups) / num_chiplets);
+}
+
 Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
          uint32_t chiplet_id, uint32_t num_chiplets)
   : SimObject<Kmu>(ctx, name)
@@ -190,9 +196,8 @@ bool Kmu::owns(uint32_t g) const {
     __unused (g);
     return true;
   } else if constexpr (VX_CFG_CHIPLET_DISPATCH == 1) {
-    // contiguous blocks: ceil(G/C) consecutive groups per chiplet
-    uint32_t chunk = std::max(1u, (total_groups_ + num_chiplets_ - 1) / num_chiplets_);
-    return (g / chunk) == chiplet_id_;
+    return g >= contiguous_begin(chiplet_id_, total_groups_, num_chiplets_)
+        && g <  contiguous_begin(chiplet_id_ + 1, total_groups_, num_chiplets_);
   } else {
     // interleaved: group g goes to chiplet g % C
     return (g % num_chiplets_) == chiplet_id_;
