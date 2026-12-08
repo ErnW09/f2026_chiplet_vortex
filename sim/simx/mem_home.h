@@ -56,20 +56,26 @@ struct PageInterleave {
   }
 };
 
-// A request bound for a partition carries a fence-token bit below its tag and
-// the partition answers with the tag unchanged, so the return side tells a
-// token's answer from a data response without state shared with the router.
-inline uint32_t home_tag(uint32_t tag, bool token) {
-  __assert((tag >> 31) == 0, "home tag overflow");
-  return (tag << 1) | (token ? 1u : 0u);
+// A request bound for a partition carries two bits below its tag, a fence
+// token and a direct bit for a request that skipped the data link, and the
+// partition answers with the tag unchanged: the return side tells a token's
+// answer from a data response, and sends each answer back the way its request
+// came, without state shared with the router.
+inline uint32_t home_tag(uint32_t tag, bool token, bool direct) {
+  __assert((tag >> 30) == 0, "home tag overflow");
+  return (tag << 2) | (direct ? 2u : 0u) | (token ? 1u : 0u);
 }
 
 inline bool home_tag_token(uint64_t tag) {
   return (tag & 1) != 0;
 }
 
+inline bool home_tag_direct(uint64_t tag) {
+  return (tag & 2) != 0;
+}
+
 inline uint64_t home_tag_strip(uint64_t tag) {
-  return tag >> 1;
+  return tag >> 2;
 }
 
 // Owns the page-home table: every request from a chiplet or the command
@@ -87,6 +93,7 @@ public:
     uint32_t page_bits;
     bool     remote_path;  // remote requests cross a data link
     uint64_t tie_seed;     // first touch: picks among chiplets that reach a page together
+    bool     code_local;   // instruction fetches never cross the data link
   };
 
   struct ChipletStats {
@@ -275,14 +282,17 @@ private:
     }
   }
 
-  // A chiplet's request, to the home its page was given on arrival.
+  // A chiplet's request, to the home its page was given on arrival. With local
+  // code every chiplet holds the read-only program image: a fetch is served at
+  // its page's home, with the timing of the chiplet's own copy.
   bool route(uint32_t lane, const MemReq& req) {
     uint32_t chiplet = lane / config_.ports;
     uint32_t home = home_.at(this->page_of(req.addr));
-    bool remote = (home != chiplet);
+    bool direct = (home != chiplet) && config_.code_local && req.flags.fetch;
+    bool remote = (home != chiplet) && !direct;
     MemReq out(req);
     out.addr = this->home_addr(req.addr);
-    out.tag = home_tag(req.tag, false);
+    out.tag = home_tag(req.tag, false, direct);
     if (!this->send(lane, home, remote, out)) {
       return false;
     }
@@ -300,7 +310,7 @@ private:
   // now would sit in a partition that may not become the page's home.
   bool route_cp(const MemReq& req) {
     MemReq out(req);
-    out.tag = home_tag(req.tag, false);
+    out.tag = home_tag(req.tag, false, false);
     uint32_t home;
     if (config_.first_touch) {
       auto it = home_.find(this->page_of(req.addr));
@@ -333,7 +343,7 @@ private:
         continue;
       }
       MemReq out(token);
-      out.tag = home_tag(token.tag, true);
+      out.tag = home_tag(token.tag, true, false);
       if (this->send(lane, h, remote, out)) {
         sent |= 1ull << h;
         path_used |= remote && config_.remote_path;
@@ -365,9 +375,10 @@ private:
 };
 
 // Returns each partition's responses to the lane of the slot they left on: a
-// remote one over the lane's remote path first. A fence token is answered once,
-// after its last partition answered. Built to tick ahead of the clusters, so a
-// local response reaches its L2 on the cycle it would from an L3 wired to it.
+// remote one over the lane's remote path first, unless its request was direct.
+// A fence token is answered once, after its last partition answered. Built to
+// tick ahead of the clusters, so a local or direct response reaches its L2 on
+// the cycle it would from an L3 wired to it.
 class MemHomeReturn : public SimObject<MemHomeReturn> {
 public:
   using Ptr = std::shared_ptr<MemHomeReturn>;
@@ -412,9 +423,6 @@ protected:
       bool cluster_lane = (k < config_.partitions * config_.ports);
       uint32_t chiplet = cluster_lane ? k / config_.ports : 0;
       bool via_path = cluster_lane && config_.remote_path;
-      if (via_path) {
-        this->enter_remote_path(k, chiplet);
-      }
       // the lane's sources: its local partition and its remote path's output,
       // or every partition when nothing crosses a remote path
       uint32_t num_sources = via_path ? 2 : config_.partitions;
@@ -431,6 +439,12 @@ protected:
         if (delivered) {
           deliver_rr_.at(k) = (s + 1) % num_sources;
         }
+      }
+      // a direct answer leaves first, so a remote one behind it can take the
+      // remote path this cycle
+      if (via_path) {
+        this->deliver_direct(k, chiplet);
+        this->enter_remote_path(k, chiplet);
       }
     }
     bool idle = true;
@@ -453,7 +467,7 @@ private:
     for (uint32_t n = 0; n < config_.partitions; ++n) {
       uint32_t h = (rr + n) % config_.partitions;
       auto& in = RspIn.at(h * lanes_ + lane);
-      if (h == chiplet || in.empty()) {
+      if (h == chiplet || in.empty() || home_tag_direct(in.peek().tag)) {
         continue;
       }
       if (RemoteOut.at(lane).try_send(in.peek(), 0)) {
@@ -461,6 +475,17 @@ private:
         rr = (h + 1) % config_.partitions;
       }
       return;
+    }
+  }
+
+  // Answers to the lane's direct requests, straight from their remote partitions.
+  void deliver_direct(uint32_t lane, uint32_t chiplet) {
+    for (uint32_t h = 0; h < config_.partitions; ++h) {
+      auto& in = RspIn.at(h * lanes_ + lane);
+      if (h == chiplet) {
+        continue;
+      }
+      while (!in.empty() && home_tag_direct(in.peek().tag) && this->deliver(lane, in)) {}
     }
   }
 

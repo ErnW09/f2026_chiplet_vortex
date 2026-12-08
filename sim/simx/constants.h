@@ -161,6 +161,8 @@ static_assert(VX_CFG_CHIPLET_MEMORY == 0 || VX_CFG_MEM_PLACEMENT == 0 || VX_CFG_
               "VX_CFG_MEM_PLACEMENT is 0 (interleaved) or 1 (first touch)");
 static_assert(VX_CFG_CHIPLET_MEMORY == 0 || VX_CFG_MEM_TIE_SEED >= 0,
               "VX_CFG_MEM_TIE_SEED is a non-negative integer");
+static_assert(VX_CFG_CHIPLET_MEMORY == 0 || VX_CFG_MEM_CODE_LOCAL == 0 || VX_CFG_MEM_CODE_LOCAL == 1,
+              "VX_CFG_MEM_CODE_LOCAL is 0 (fetches cross the data link) or 1 (code is local)");
 static_assert(VX_CFG_CHIPLET_MEMORY == 0
               || (ispow2(VX_CFG_MEM_PAGE_SIZE) && VX_CFG_MEM_PAGE_SIZE >= VX_CFG_MEM_BLOCK_SIZE),
               "VX_CFG_MEM_PAGE_SIZE must be a power of two of at least VX_CFG_MEM_BLOCK_SIZE");

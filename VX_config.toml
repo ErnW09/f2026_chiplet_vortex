@@ -419,6 +419,12 @@ VX_CFG_MEM_PLACEMENT = 0
 # the page number and this seed. Vary it to measure how much a result owes to
 # those ties.
 VX_CFG_MEM_TIE_SEED = 0
+# Instruction fetches with per-chiplet memory. 1: each chiplet holds the
+# read-only program image, so a fetch never crosses the data link; only the
+# timing of that copy is modelled: a code page keeps its single home and a
+# fetch is served there, as fast as a local request. 0: a fetch to a code page
+# homed on another chiplet is remote, like any data access.
+VX_CFG_MEM_CODE_LOCAL = 1
 # Placement granule in bytes: a power of two, at least VX_CFG_MEM_BLOCK_SIZE.
 VX_CFG_MEM_PAGE_SIZE = 4096
 # Data-link crossings each way for a remote access: 2 routes through the hub,
