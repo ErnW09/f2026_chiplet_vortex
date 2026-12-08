@@ -63,15 +63,17 @@ ProcessorImpl::ProcessorImpl()
 
   // create kernel management unit (SimObject)
   constexpr uint32_t total_cores = VX_CFG_NUM_CLUSTERS * NUM_SOCKETS * VX_CFG_SOCKET_SIZE;
-  // Local view (VX_CFG_CHIPLET_DISPATCH != 0): a KMU per chiplet, each feeding
-  // only its own cluster's cores. Otherwise a single central KMU.
+  // Local view (VX_CFG_CHIPLET_DISPATCH 1 and 2): a KMU per chiplet, each
+  // feeding only its own cluster's cores. Otherwise (0 and 3) a single central
+  // KMU, the coordinator; mode 3 needs to know which lanes belong to which
+  // chiplet.
   char sname_kmu[32];
-  constexpr bool static_dispatch = VX_CFG_CHIPLET_DISPATCH != 0;
+  constexpr bool static_dispatch = VX_CFG_CHIPLET_DISPATCH == 1 || VX_CFG_CHIPLET_DISPATCH == 2;
   constexpr uint32_t num_kmus = static_dispatch ? VX_CFG_NUM_CLUSTERS : 1;
   constexpr uint32_t cores_per_kmu = total_cores / num_kmus;
   for (uint32_t k = 0; k < num_kmus; ++k) {
     snprintf(sname_kmu, sizeof(sname_kmu), "kmu%d", k);
-    kmus_.push_back(Kmu::Create(sname_kmu, cores_per_kmu, k, num_kmus));
+    kmus_.push_back(Kmu::Create(sname_kmu, cores_per_kmu, k, VX_CFG_NUM_CLUSTERS));
   }
 
   char sname[100];
@@ -593,11 +595,25 @@ int ProcessorImpl::run() {
   std::cout << "LAUNCH: wall_cycles=" << wall_cycles
             << ", core_idle_cycles=" << idle_cycles
             << ", cores=" << total_cores << std::endl;
-  if constexpr (VX_CFG_CHIPLET_DISPATCH != 0) {
+  if constexpr (VX_CFG_CHIPLET_DISPATCH == 1 || VX_CFG_CHIPLET_DISPATCH == 2) {
     std::cout << "LAUNCH: dispatch=" << (VX_CFG_CHIPLET_DISPATCH == 1 ? "contiguous" : "interleaved")
               << ", ctas_per_chiplet=";
     for (uint32_t k = 0; k < kmus_.size(); ++k) {
       std::cout << (k ? "," : "") << kmus_[k]->issued();
+    }
+    std::cout << std::endl;
+  } else if constexpr (VX_CFG_CHIPLET_DISPATCH == 3) {
+    auto& ctas = kmus_.at(0)->chiplet_ctas();
+    auto& stolen = kmus_.at(0)->chiplet_stolen();
+    std::cout << "LAUNCH: dispatch=rebalance, base="
+              << (VX_CFG_REBALANCE_BASE == 0 ? "contiguous" : "interleaved")
+              << ", pool_pct=" << VX_CFG_REBALANCE_POOL << ", ctas_per_chiplet=";
+    for (uint32_t k = 0; k < ctas.size(); ++k) {
+      std::cout << (k ? "," : "") << ctas[k];
+    }
+    std::cout << ", stolen_per_chiplet=";
+    for (uint32_t k = 0; k < stolen.size(); ++k) {
+      std::cout << (k ? "," : "") << stolen[k];
     }
     std::cout << std::endl;
   }

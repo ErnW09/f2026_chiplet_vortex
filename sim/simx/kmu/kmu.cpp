@@ -17,6 +17,13 @@
 
 using namespace vortex;
 
+static_assert(VX_CFG_CHIPLET_DISPATCH >= 0 && VX_CFG_CHIPLET_DISPATCH <= 3,
+              "VX_CFG_CHIPLET_DISPATCH must be 0, 1, 2 or 3");
+static_assert(VX_CFG_REBALANCE_BASE == 0 || VX_CFG_REBALANCE_BASE == 1,
+              "VX_CFG_REBALANCE_BASE must be 0 or 1");
+static_assert(VX_CFG_REBALANCE_POOL >= 0 && VX_CFG_REBALANCE_POOL <= 100,
+              "VX_CFG_REBALANCE_POOL is a percentage");
+
 // Balanced contiguous split: chiplet k of C owns groups
 // [floor(k*G/C), floor((k+1)*G/C)), so share sizes differ by at most one.
 static uint32_t contiguous_begin(uint32_t k, uint32_t num_groups, uint32_t num_chiplets) {
@@ -47,7 +54,18 @@ Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
   , cluster_locked_(false)
   , cluster_core_(0)
   , inflight_(num_cores, 0)
+  , share_size_(num_chiplets, 0)
+  , pool_size_(num_chiplets, 0)
+  , next_own_(num_chiplets, 0)
+  , steal_end_(num_chiplets, 0)
+  , rr_chiplet_(0)
+  , rr_lane_(num_chiplets, 0)
+  , group_owner_(0)
+  , groups_issued_(0)
+  , chiplet_ctas_(num_chiplets, 0)
+  , chiplet_stolen_(num_chiplets, 0)
 {
+  assert(num_chiplets != 0 && (num_cores % num_chiplets) == 0);
   block_dim_[0]    = block_dim_[1]    = block_dim_[2]    = 1;
   grid_dim_[0]     = grid_dim_[1]     = grid_dim_[2]     = 1;
   cluster_dim_[0]  = cluster_dim_[1]  = cluster_dim_[2]  = 1;
@@ -75,6 +93,12 @@ void Kmu::on_reset() {
   group_origin_[0] = group_origin_[1] = group_origin_[2] = 0;
   intra_offset_[0] = intra_offset_[1] = intra_offset_[2] = 0;
   inflight_.assign(inflight_.size(), 0);
+  next_own_.assign(next_own_.size(), 0);
+  steal_end_.assign(steal_end_.size(), 0);
+  rr_chiplet_      = 0;
+  rr_lane_.assign(rr_lane_.size(), 0);
+  group_owner_     = 0;
+  groups_issued_   = 0;
 }
 
 void Kmu::dcr_write(uint32_t addr, uint32_t value) {
@@ -122,7 +146,31 @@ void Kmu::start() {
                      * (grid_dim_[2] / cluster_dim_[2]);
     group_origin_[0] = group_origin_[1] = group_origin_[2] = 0;
     intra_offset_[0] = intra_offset_[1] = intra_offset_[2] = 0;
-    this->tick_wake();
+    if constexpr (VX_CFG_CHIPLET_DISPATCH == 3) {
+      // A pool is its chiplet's share times the percentage, rounded to the
+      // nearest group (halves up).
+      for (uint32_t k = 0; k < num_chiplets_; ++k) {
+        uint32_t n;
+        if constexpr (VX_CFG_REBALANCE_BASE == 0) {
+          n = contiguous_begin(k + 1, total_groups_, num_chiplets_)
+            - contiguous_begin(k, total_groups_, num_chiplets_);
+        } else {
+          n = (total_groups_ > k) ? (total_groups_ - k - 1) / num_chiplets_ + 1 : 0;
+        }
+        share_size_[k] = n;
+        pool_size_[k]  = uint32_t((uint64_t(n) * VX_CFG_REBALANCE_POOL + 50) / 100);
+        next_own_[k]   = 0;
+        steal_end_[k]  = n;
+        rr_lane_[k]    = 0;
+      }
+      rr_chiplet_    = 0;
+      groups_issued_ = 0;
+      chiplet_ctas_.assign(num_chiplets_, 0);
+      chiplet_stolen_.assign(num_chiplets_, 0);
+      running_ = (total_groups_ != 0);
+    }
+    if (running_)
+      this->tick_wake();
   }
 }
 
@@ -141,6 +189,10 @@ void Kmu::on_tick() {
     this->tick_sleep();
     return;
   }
+  if constexpr (VX_CFG_CHIPLET_DISPATCH == 3) {
+    this->tick_rebalance();
+    return;
+  }
   // Steering: a locked cluster's remaining members stay with the owning core;
   // otherwise the next cluster goes to the nearest ready lane from the
   // round-robin pointer, so a core that drains its work sooner takes the next
@@ -151,7 +203,7 @@ void Kmu::on_tick() {
   // Local view: pass over the CTA groups another chiplet owns. The static
   // rule is evaluated here with no message to anyone, so skipping costs no
   // cycles and no link traffic.
-  if constexpr (VX_CFG_CHIPLET_DISPATCH != 0) {
+  if constexpr (VX_CFG_CHIPLET_DISPATCH == 1 || VX_CFG_CHIPLET_DISPATCH == 2) {
     if (!cluster_locked_) {
       while (running_ && !this->owns(group_idx_)) {
         while (running_ && !this->advance()) {}
@@ -192,16 +244,114 @@ void Kmu::on_tick() {
 }
 
 bool Kmu::owns(uint32_t g) const {
-  if constexpr (VX_CFG_CHIPLET_DISPATCH == 0) {
-    __unused (g);
-    return true;
-  } else if constexpr (VX_CFG_CHIPLET_DISPATCH == 1) {
+  if constexpr (VX_CFG_CHIPLET_DISPATCH == 1) {
     return g >= contiguous_begin(chiplet_id_, total_groups_, num_chiplets_)
         && g <  contiguous_begin(chiplet_id_ + 1, total_groups_, num_chiplets_);
-  } else {
+  } else if constexpr (VX_CFG_CHIPLET_DISPATCH == 2) {
     // interleaved: group g goes to chiplet g % C
     return (g % num_chiplets_) == chiplet_id_;
+  } else {
+    __unused (g);
+    return true;
   }
+}
+
+void Kmu::tick_rebalance() {
+  // One CTA per cycle over every lane, as in mode 0. The coordinator rotates
+  // over chiplets, so each starts within a few cycles of the others, and over
+  // each chiplet's ready lanes as a local KMU would. A chiplet with a ready
+  // lane but nothing to take is passed over.
+  uint32_t num_cores = bus_out.size();
+  uint32_t lanes_per_chiplet = num_cores / num_chiplets_;
+  auto lane_ready = [&](uint32_t c) {
+    return !bus_out.at(c).full() && inflight_[c] < LAUNCH_CREDITS;
+  };
+  uint32_t target = num_cores;
+  if (cluster_locked_) {
+    if (lane_ready(cluster_core_)) {
+      target = cluster_core_;
+    }
+  } else {
+    for (uint32_t i = 0; i < num_chiplets_ && target == num_cores; ++i) {
+      uint32_t k = (rr_chiplet_ + i) % num_chiplets_;
+      for (uint32_t j = 0; j < lanes_per_chiplet; ++j) {
+        uint32_t c = k * lanes_per_chiplet + (rr_lane_[k] + j) % lanes_per_chiplet;
+        if (lane_ready(c)) {
+          uint32_t g;
+          if (this->take_group(k, &g, &group_owner_)) {
+            this->seek_group(g);
+            target = c;
+          }
+          break;
+        }
+      }
+    }
+  }
+  if (target == num_cores)
+    return;
+  kmu_req_t req{};
+  bool sent = this->next_cta(&req, target);
+  assert(sent);
+  __unused (sent);
+  bus_out.at(target).send(req, 0);
+  ++inflight_[target];
+  uint32_t k = target / lanes_per_chiplet;
+  ++chiplet_ctas_[k];
+  if (group_owner_ != k) {
+    ++chiplet_stolen_[k];
+  }
+  if (!cluster_locked_) {
+    // Group complete. The walk's end-of-grid test does not hold for groups
+    // issued out of walk order, so count them instead.
+    ++groups_issued_;
+    running_ = (groups_issued_ < total_groups_);
+    rr_lane_[k] = (target % lanes_per_chiplet + 1) % lanes_per_chiplet;
+    rr_chiplet_ = (k + 1) % num_chiplets_;
+  }
+}
+
+bool Kmu::take_group(uint32_t k, uint32_t* g, uint32_t* owner) {
+  if (next_own_[k] < steal_end_[k]) {
+    *owner = k;
+    *g = this->share_group(k, next_own_[k]++);
+    return true;
+  }
+  // Steal from the end of the pool with the most groups left (lowest id on a
+  // tie), so its owner keeps walking its share in order.
+  uint32_t victim = num_chiplets_;
+  uint32_t most = 0;
+  for (uint32_t v = 0; v < num_chiplets_; ++v) {
+    uint32_t pool_begin = std::max(next_own_[v], share_size_[v] - pool_size_[v]);
+    uint32_t left = (steal_end_[v] > pool_begin) ? steal_end_[v] - pool_begin : 0;
+    if (left > most) {
+      most = left;
+      victim = v;
+    }
+  }
+  if (victim == num_chiplets_)
+    return false;
+  *owner = victim;
+  *g = this->share_group(victim, --steal_end_[victim]);
+  return true;
+}
+
+uint32_t Kmu::share_group(uint32_t k, uint32_t j) const {
+  if constexpr (VX_CFG_REBALANCE_BASE == 0) {
+    return contiguous_begin(k, total_groups_, num_chiplets_) + j;
+  } else {
+    return k + j * num_chiplets_;
+  }
+}
+
+void Kmu::seek_group(uint32_t g) {
+  uint32_t groups_x = grid_dim_[0] / cluster_dim_[0];
+  uint32_t groups_y = grid_dim_[1] / cluster_dim_[1];
+  group_origin_[0] = (g % groups_x) * cluster_dim_[0];
+  group_origin_[1] = ((g / groups_x) % groups_y) * cluster_dim_[1];
+  group_origin_[2] = (g / (groups_x * groups_y)) * cluster_dim_[2];
+  intra_offset_[0] = intra_offset_[1] = intra_offset_[2] = 0;
+  group_idx_ = g;
+  cta_id_    = g * cluster_dim_[0] * cluster_dim_[1] * cluster_dim_[2];
 }
 
 bool Kmu::next_cta(kmu_req_t* req, uint32_t core_id) {

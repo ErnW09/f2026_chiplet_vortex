@@ -108,8 +108,8 @@ private:
   // True once the device walker has latched a page fault.
   bool mmu_fault_pending() const;
 
-  // One KMU in monolithic/coordinator mode (VX_CFG_CHIPLET_DISPATCH == 0), one
-  // per cluster (chiplet) in local-view mode.
+  // One KMU in monolithic/coordinator mode (VX_CFG_CHIPLET_DISPATCH 0 and 3),
+  // one per cluster (chiplet) in local-view mode (1 and 2).
   std::vector<Kmu::Ptr> kmus_;
 
   // Die-to-die data link lanes, one request and one response path per cluster
