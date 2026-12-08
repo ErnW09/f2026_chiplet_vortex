@@ -25,6 +25,9 @@ public:
 	struct Config {
 		uint32_t num_ports;
 		DramSim::Config dram;  // one DRAM channel per memory bank
+		// Backing-RAM address of a request address, when the device side
+		// addresses this memory in a local space of its own; unset is identity.
+		std::function<uint64_t(uint64_t)> ram_addr;
 	};
 
 	struct PerfStats {

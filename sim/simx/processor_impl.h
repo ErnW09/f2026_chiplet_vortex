@@ -19,6 +19,7 @@
 #include "cluster.h"
 #include "kmu.h"
 #include "bw_link.h"
+#include "mem_home.h"
 #include "gbar_unit.h"
 #include "cp_llc_port.h"
 
@@ -63,7 +64,9 @@ public:
   void start_kmus() { for (auto& k : kmus_) k->start(); }
 
   void set_mem_telemetry_hook(Memory::PreSendHook hook) {
-    memsim_->set_pre_send_hook(std::move(hook));
+    for (auto& memsim : memsims_) {
+      memsim->set_pre_send_hook(hook);
+    }
   }
 
   // Functional backing store (device physical memory). Exposed so the raster
@@ -109,13 +112,20 @@ private:
   // per cluster (chiplet) in local-view mode.
   std::vector<Kmu::Ptr> kmus_;
 
-  // Die-to-die data link lanes, one request and one response lane per cluster
-  // memory port. Empty when the link is off (latency 0 and unlimited bandwidth).
-  std::vector<BwLink<MemReq>::Ptr> data_req_links_;
-  std::vector<BwLink<MemRsp>::Ptr> data_rsp_links_;
+  // Die-to-die data link lanes, one request and one response path per cluster
+  // memory port, each a series of link crossings: one to the hub L3, or a
+  // remote access's hops with per-chiplet memory. Empty when the link is off
+  // (latency 0 and unlimited bandwidth).
+  std::vector<std::vector<BwLink<MemReq>::Ptr>> data_req_links_;
+  std::vector<std::vector<BwLink<MemRsp>::Ptr>> data_rsp_links_;
   std::vector<Cluster::Ptr> clusters_;
   GbarUnit::Ptr gbar_unit_;     // device-level global barrier (multi-cluster)
-  Memory::Ptr memsim_;
+  // One per memory partition: the hub's single DRAM and L3, or each chiplet's.
+  std::vector<Memory::Ptr> memsims_;
+  std::vector<Cache::Ptr> l3caches_;
+  // Per-chiplet memory: requests to their page's home partition and back.
+  MemHomeRouter::Ptr mem_router_;
+  MemHomeReturn::Ptr mem_return_;
 #ifdef VX_CFG_VM_ENABLE
   uint64_t    mmu_satp_ = 0;    // assembled from the two DCR halves
   // Device-level walker: one Ptw serves every cluster's L2 TLB, its PTE
@@ -124,7 +134,6 @@ private:
   PtwMux::Ptr dev_ptw_mux_;
 #endif
   RAM*        ram_ = nullptr;   // functional backing store (set by attach_ram)
-  Cache::Ptr l3cache_;
   CpLlcPort::Ptr cp_llc_port_;  // CP DMA client of the last-level cache
   bool platform_reset_ = false;
   uint64_t perf_mem_reads_ = 0;

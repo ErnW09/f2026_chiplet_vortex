@@ -39,6 +39,20 @@ static void simx_print_backtrace() {
   std::free(symbols);
 }
 
+// Data-link charging: every message carries a header, and a block of data
+// rides with writes, atomics and read responses. Request kinds: rd (LD), wr
+// (ST), amo, other.
+static void data_link_req_size(const MemReq& r, uint32_t& bytes, uint32_t& kind) {
+  bool data = memop_is_write(r.op) || memop_is_atomic(r.op);
+  bytes = VX_CFG_DATA_LINK_HEADER + (data ? VX_CFG_MEM_BLOCK_SIZE : 0);
+  kind = (r.op == MemOp::LD) ? 0 : (r.op == MemOp::ST) ? 1 : memop_is_atomic(r.op) ? 2 : 3;
+}
+
+static void data_link_rsp_size(const MemRsp& r, uint32_t& bytes, uint32_t& kind) {
+  bytes = VX_CFG_DATA_LINK_HEADER + (r.data ? VX_CFG_MEM_BLOCK_SIZE : 0);
+  kind = 0;
+}
+
 ProcessorImpl::ProcessorImpl()
   : clusters_(VX_CFG_NUM_CLUSTERS)
 {
@@ -60,16 +74,91 @@ ProcessorImpl::ProcessorImpl()
     kmus_.push_back(Kmu::Create(sname_kmu, cores_per_kmu, k, num_kmus));
   }
 
-  // create memory simulator; with the CP writing into the last-level cache,
-  // the memory side carries a transfer's fills across the launch reset
+  char sname[100];
+
+  constexpr bool chiplet_memory = (VX_CFG_CHIPLET_MEMORY != 0);
+  constexpr bool first_touch = chiplet_memory && (VX_CFG_MEM_PLACEMENT == 1);
+  constexpr bool data_link = (VX_CFG_DATA_LINK_LATENCY != 0 || VX_CFG_DATA_LINK_BW != 0);
+  constexpr uint32_t mem_lanes = VX_CFG_NUM_CLUSTERS * VX_CFG_L2_MEM_PORTS;
+  const PageInterleave interleave{MEM_PARTITIONS, log2ceil(VX_CFG_MEM_PAGE_SIZE)};
+
+  // create memory simulator, one per memory partition; with the CP writing
+  // into the last-level cache, the memory side carries a transfer's fills
+  // across the launch reset
   auto dram_config = DramSim::platform_config();
   dram_config.block_size = VX_CFG_MEM_BLOCK_SIZE;
   {
     SimPlatform::LaunchKeepScope keep(CP_ON_L2 != 0 || CP_ON_L3 != 0);
-    memsim_ = Memory::Create("dram", Memory::Config{VX_CFG_L3_MEM_PORTS, dram_config});
+    for (uint32_t h = 0; h < MEM_PARTITIONS; ++h) {
+      Memory::Config mem_config{VX_CFG_L3_MEM_PORTS, dram_config, nullptr};
+      if constexpr (chiplet_memory) {
+        snprintf(sname, 100, "dram%d", h);
+        if constexpr (!first_touch) {
+          mem_config.ram_addr = [interleave, h](uint64_t addr) {
+            return interleave.to_global(addr, h);
+          };
+        }
+      } else {
+        snprintf(sname, 100, "dram");
+      }
+      memsims_.push_back(Memory::Create(sname, mem_config));
+    }
   }
 
-  char sname[100];
+  // The die-to-die link: a lane's request or response path is a series of
+  // crossings, each the same link the hub build has. Each crossing ticks after
+  // whatever feeds it, so it adds exactly its own latency.
+  auto link_name = [&](const char* dir, uint32_t lane, uint32_t hop, uint32_t hops) {
+    uint32_t cluster = lane / VX_CFG_L2_MEM_PORTS;
+    uint32_t port = lane % VX_CFG_L2_MEM_PORTS;
+    if (hops == 1) {
+      snprintf(sname, 100, "data-link-%s%u-%u", dir, cluster, port);
+    } else {
+      snprintf(sname, 100, "data-link-%s%u-%u-hop%u", dir, cluster, port, hop);
+    }
+    return sname;
+  };
+  auto make_req_path = [&](uint32_t lane, uint32_t hops) {
+    std::vector<BwLink<MemReq>::Ptr> path;
+    for (uint32_t n = 0; n < hops; ++n) {
+      path.push_back(BwLink<MemReq>::Create(link_name("req", lane, n, hops), VX_CFG_DATA_LINK_LATENCY,
+                                            VX_CFG_DATA_LINK_BW, data_link_req_size));
+      if (n != 0) {
+        path.at(n - 1)->Out.bind(&path.at(n)->In);
+      }
+    }
+    return path;
+  };
+  auto make_rsp_path = [&](uint32_t lane, uint32_t hops) {
+    std::vector<BwLink<MemRsp>::Ptr> path;
+    for (uint32_t n = 0; n < hops; ++n) {
+      path.push_back(BwLink<MemRsp>::Create(link_name("rsp", lane, n, hops), VX_CFG_DATA_LINK_LATENCY,
+                                            VX_CFG_DATA_LINK_BW, data_link_rsp_size));
+      if (n != 0) {
+        path.at(n - 1)->Out.bind(&path.at(n)->In);
+      }
+    }
+    return path;
+  };
+
+  // Per-chiplet memory returns responses through an object built ahead of the
+  // clusters: it ticks before their L2s, so a local response reaches its L2
+  // on the cycle it would from an L3 wired straight to it.
+  if constexpr (chiplet_memory) {
+    {
+      SimPlatform::LaunchKeepScope keep(CP_ON_L3 != 0);
+      mem_return_ = MemHomeReturn::Create("mem-return", MemHomeReturn::Config{
+        MEM_PARTITIONS, VX_CFG_L2_MEM_PORTS, CP_ON_L3 != 0, data_link});
+    }
+    if constexpr (data_link) {
+      for (uint32_t k = 0; k < mem_lanes; ++k) {
+        auto path = make_rsp_path(k, VX_CFG_MEM_REMOTE_HOPS);
+        mem_return_->RemoteOut.at(k).bind(&path.front()->In);
+        path.back()->Out.bind(&mem_return_->RemoteIn.at(k));
+        data_rsp_links_.push_back(std::move(path));
+      }
+    }
+  }
 
   // create clusters
   for (uint32_t i = 0; i < VX_CFG_NUM_CLUSTERS; ++i) {
@@ -138,37 +227,64 @@ ProcessorImpl::ProcessorImpl()
     }
   }
 
-  // create L3 cache; when L3 is enabled it is the LLC, otherwise it is a
-  // transparent bypass arbiter and the L2 (or L1) is the LLC.
+  // Per-chiplet memory routes every request to its page's home partition. The
+  // router ticks after the clusters' L2s and before the partitions, so a local
+  // request reaches its partition on the cycle it would reach a wired L3.
+  if constexpr (chiplet_memory) {
+    {
+      SimPlatform::LaunchKeepScope keep(CP_ON_L3 != 0);
+      mem_router_ = MemHomeRouter::Create("mem-router", MemHomeRouter::Config{
+        MEM_PARTITIONS, VX_CFG_L2_MEM_PORTS, CP_ON_L3 != 0, first_touch,
+        log2ceil(VX_CFG_MEM_PAGE_SIZE), data_link});
+    }
+    if constexpr (data_link) {
+      for (uint32_t k = 0; k < mem_lanes; ++k) {
+        auto path = make_req_path(k, VX_CFG_MEM_REMOTE_HOPS);
+        mem_router_->RemoteOut.at(k).bind(&path.front()->In);
+        path.back()->Out.bind(&mem_router_->RemoteIn.at(k));
+        data_req_links_.push_back(std::move(path));
+      }
+    }
+  }
+
+  // create L3 cache, one per memory partition; when L3 is enabled it is the
+  // LLC, otherwise it is a transparent bypass arbiter and the L2 (or L1) is the
+  // LLC. A per-chiplet partition is the last level for the pages homed there.
   {
     SimPlatform::LaunchKeepScope keep(CP_ON_L2 != 0 || CP_ON_L3 != 0);
-    l3cache_ = Cache::Create("l3cache", Cache::Config{
-      !VX_CFG_L3_ENABLED,
-      VX_CFG_L3_SIZE,            // size
-      log2ceil(VX_CFG_L3_LINE_SIZE),   // L
-      log2ceil(VX_CFG_L3_SECTOR_SIZE), // S
-      log2ceil(VX_CFG_L2_SECTOR_SIZE), // W
-      VX_CFG_L3_NUM_WAYS,              // ways
-      log2ceil(VX_CFG_L3_NUM_BANKS),   // B
-      VX_CFG_XLEN,                     // address bits
-      L3_CACHE_REQS,                   // request size
-      VX_CFG_L3_MEM_PORTS,             // memory ports
-      VX_CFG_L3_WRITEBACK,             // write-back
-      false,                    // write response
-      VX_CFG_L3_MSHR_SIZE,             // mshr size
-      VX_CFG_L3_LATENCY,               // pipeline latency
-      VX_CFG_L3_REPL_POLICY,           // replacement policy
-      VX_CFG_L3_ENABLED != 0,          // is_llc when L3 is the LLC
-      true,                            // non-cacheable bypass
-      false,                           // bank_hash
-      L3_SHARED_LLC,                   // shared_llc
-      VX_CFG_L3_LAZY_FETCH != 0,       // lazy_fetch
-      true,                            // core-response register (behind the bypass layer)
-      0,                               // read_merge
-      CP_ON_L3 != 0,                   // write_around
-      VX_CFG_L3_MRSQ_SIZE != 0,        // memory-response queue
+    for (uint32_t h = 0; h < MEM_PARTITIONS; ++h) {
+      if constexpr (chiplet_memory) {
+        snprintf(sname, 100, "l3cache%d", h);
+      } else {
+        snprintf(sname, 100, "l3cache");
       }
-    );
+      l3caches_.push_back(Cache::Create(sname, Cache::Config{
+        !VX_CFG_L3_ENABLED,
+        L3_PARTITION_SIZE,               // size
+        log2ceil(VX_CFG_L3_LINE_SIZE),   // L
+        log2ceil(VX_CFG_L3_SECTOR_SIZE), // S
+        log2ceil(VX_CFG_L2_SECTOR_SIZE), // W
+        VX_CFG_L3_NUM_WAYS,              // ways
+        log2ceil(VX_CFG_L3_NUM_BANKS),   // B
+        VX_CFG_XLEN,                     // address bits
+        L3_CACHE_REQS,                   // request size
+        VX_CFG_L3_MEM_PORTS,             // memory ports
+        VX_CFG_L3_WRITEBACK,             // write-back
+        false,                    // write response
+        VX_CFG_L3_MSHR_SIZE,             // mshr size
+        VX_CFG_L3_LATENCY,               // pipeline latency
+        VX_CFG_L3_REPL_POLICY,           // replacement policy
+        VX_CFG_L3_ENABLED != 0,          // is_llc when L3 is the LLC
+        true,                            // non-cacheable bypass
+        false,                           // bank_hash
+        L3_SHARED_LLC,                   // shared_llc
+        VX_CFG_L3_LAZY_FETCH != 0,       // lazy_fetch
+        true,                            // core-response register (behind the bypass layer)
+        0,                               // read_merge
+        CP_ON_L3 != 0,                   // write_around
+        VX_CFG_L3_MRSQ_SIZE != 0,        // memory-response queue
+      }));
+    }
   }
 
 #if VX_CFG_EXT_A_ENABLED
@@ -191,35 +307,42 @@ ProcessorImpl::ProcessorImpl()
 #endif
 
   // connect L3 core interfaces
-  for (uint32_t i = 0; i < VX_CFG_NUM_CLUSTERS; ++i) {
-    for (uint32_t j = 0; j < VX_CFG_L2_MEM_PORTS; ++j) {
-      auto& l3_req = l3cache_->core_req_in.at(i * VX_CFG_L2_MEM_PORTS + j);
-      auto& l3_rsp = l3cache_->core_rsp_out.at(i * VX_CFG_L2_MEM_PORTS + j);
-      if constexpr (VX_CFG_DATA_LINK_LATENCY != 0 || VX_CFG_DATA_LINK_BW != 0) {
-        // Die-to-die data link between this chiplet's L2 and the shared L3.
-        constexpr uint32_t hdr = VX_CFG_DATA_LINK_HEADER;
-        snprintf(sname, 100, "data-link-req%d-%d", i, j);
-        auto req_link = BwLink<MemReq>::Create(sname, VX_CFG_DATA_LINK_LATENCY, VX_CFG_DATA_LINK_BW,
-          [](const MemReq& r, uint32_t& bytes, uint32_t& kind) {
-            bool data = memop_is_write(r.op) || memop_is_atomic(r.op);
-            bytes = hdr + (data ? VX_CFG_MEM_BLOCK_SIZE : 0);
-            kind = (r.op == MemOp::LD) ? 0 : (r.op == MemOp::ST) ? 1 : memop_is_atomic(r.op) ? 2 : 3;
-          });
-        clusters_.at(i)->mem_req_out.at(j).bind(&req_link->In);
-        req_link->Out.bind(&l3_req);
-        snprintf(sname, 100, "data-link-rsp%d-%d", i, j);
-        auto rsp_link = BwLink<MemRsp>::Create(sname, VX_CFG_DATA_LINK_LATENCY, VX_CFG_DATA_LINK_BW,
-          [](const MemRsp& r, uint32_t& bytes, uint32_t& kind) {
-            bytes = hdr + (r.data ? VX_CFG_MEM_BLOCK_SIZE : 0);
-            kind = 0;
-          });
-        l3_rsp.bind(&rsp_link->In);
-        rsp_link->Out.bind(&clusters_.at(i)->mem_rsp_in.at(j));
-        data_req_links_.push_back(req_link);
-        data_rsp_links_.push_back(rsp_link);
-      } else {
-        clusters_.at(i)->mem_req_out.at(j).bind(&l3_req);
-        l3_rsp.bind(&clusters_.at(i)->mem_rsp_in.at(j));
+  if constexpr (chiplet_memory) {
+    // Lane k of the router and of the return side is slot k of every
+    // partition: the clusters' L2 memory ports, then the CP's DMA port.
+    for (uint32_t i = 0; i < VX_CFG_NUM_CLUSTERS; ++i) {
+      for (uint32_t j = 0; j < VX_CFG_L2_MEM_PORTS; ++j) {
+        uint32_t k = i * VX_CFG_L2_MEM_PORTS + j;
+        clusters_.at(i)->mem_req_out.at(j).bind(&mem_router_->ReqIn.at(k));
+        mem_return_->RspOut.at(k).bind(&clusters_.at(i)->mem_rsp_in.at(j));
+      }
+    }
+    for (uint32_t h = 0; h < MEM_PARTITIONS; ++h) {
+      for (uint32_t k = 0; k < L3_CACHE_REQS; ++k) {
+        mem_router_->ReqOut.at(h * L3_CACHE_REQS + k).bind(&l3caches_.at(h)->core_req_in.at(k));
+        l3caches_.at(h)->core_rsp_out.at(k).bind(&mem_return_->RspIn.at(h * L3_CACHE_REQS + k));
+      }
+    }
+  } else {
+    for (uint32_t i = 0; i < VX_CFG_NUM_CLUSTERS; ++i) {
+      for (uint32_t j = 0; j < VX_CFG_L2_MEM_PORTS; ++j) {
+        uint32_t k = i * VX_CFG_L2_MEM_PORTS + j;
+        auto& l3_req = l3caches_.at(0)->core_req_in.at(k);
+        auto& l3_rsp = l3caches_.at(0)->core_rsp_out.at(k);
+        if constexpr (data_link) {
+          // Die-to-die data link between this chiplet's L2 and the shared L3.
+          auto req_path = make_req_path(k, 1);
+          auto rsp_path = make_rsp_path(k, 1);
+          clusters_.at(i)->mem_req_out.at(j).bind(&req_path.front()->In);
+          req_path.back()->Out.bind(&l3_req);
+          l3_rsp.bind(&rsp_path.front()->In);
+          rsp_path.back()->Out.bind(&clusters_.at(i)->mem_rsp_in.at(j));
+          data_req_links_.push_back(std::move(req_path));
+          data_rsp_links_.push_back(std::move(rsp_path));
+        } else {
+          clusters_.at(i)->mem_req_out.at(j).bind(&l3_req);
+          l3_rsp.bind(&clusters_.at(i)->mem_rsp_in.at(j));
+        }
       }
     }
   }
@@ -241,8 +364,8 @@ ProcessorImpl::ProcessorImpl()
     dev_ptw_->MemReqOut.bind(&clusters_.at(0)->ptw_mem_req_in());
     clusters_.at(0)->ptw_mem_rsp_out().bind(&dev_ptw_->MemRspIn);
   } else {
-    dev_ptw_->MemReqOut.bind(&l3cache_->core_req_in.at(VX_CFG_L3_PTW_IDX));
-    l3cache_->core_rsp_out.at(VX_CFG_L3_PTW_IDX).bind(&dev_ptw_->MemRspIn);
+    dev_ptw_->MemReqOut.bind(&l3caches_.at(0)->core_req_in.at(VX_CFG_L3_PTW_IDX));
+    l3caches_.at(0)->core_rsp_out.at(VX_CFG_L3_PTW_IDX).bind(&dev_ptw_->MemRspIn);
   }
 #endif
 
@@ -253,30 +376,37 @@ ProcessorImpl::ProcessorImpl()
     if constexpr (CP_ON_L2 != 0) {
       cp_llc_port_->MemReqOut.bind(&clusters_.at(0)->cp_mem_req_in());
       clusters_.at(0)->cp_mem_rsp_out().bind(&cp_llc_port_->MemRspIn);
+    } else if constexpr (chiplet_memory) {
+      cp_llc_port_->MemReqOut.bind(&mem_router_->ReqIn.at(L3_CP_IDX));
+      mem_return_->RspOut.at(L3_CP_IDX).bind(&cp_llc_port_->MemRspIn);
     } else {
-      cp_llc_port_->MemReqOut.bind(&l3cache_->core_req_in.at(L3_CP_IDX));
-      l3cache_->core_rsp_out.at(L3_CP_IDX).bind(&cp_llc_port_->MemRspIn);
+      cp_llc_port_->MemReqOut.bind(&l3caches_.at(0)->core_req_in.at(L3_CP_IDX));
+      l3caches_.at(0)->core_rsp_out.at(L3_CP_IDX).bind(&cp_llc_port_->MemRspIn);
     }
   }
 
   // connect L3 memory interfaces
-  for (uint32_t i = 0; i < VX_CFG_L3_MEM_PORTS; ++i) {
-    l3cache_->mem_req_out.at(i).bind(&memsim_->mem_req_in.at(i));
-    memsim_->mem_rsp_out.at(i).bind(&l3cache_->mem_rsp_in.at(i));
+  for (uint32_t h = 0; h < MEM_PARTITIONS; ++h) {
+    for (uint32_t i = 0; i < VX_CFG_L3_MEM_PORTS; ++i) {
+      l3caches_.at(h)->mem_req_out.at(i).bind(&memsims_.at(h)->mem_req_in.at(i));
+      memsims_.at(h)->mem_rsp_out.at(i).bind(&l3caches_.at(h)->mem_rsp_in.at(i));
+    }
   }
 
-  // set up memory profiling
-  for (uint32_t i = 0; i < VX_CFG_L3_MEM_PORTS; ++i) {
-    memsim_->mem_req_in.at(i).tx_callback([&](const MemReq& req, uint64_t cycle){
-      __unused (cycle);
-      perf_mem_reads_  += !req.is_write();
-      perf_mem_writes_ += req.is_write();
-      perf_mem_pending_reads_ += !req.is_write();
-    });
-    memsim_->mem_rsp_out.at(i).tx_callback([&](const MemRsp&, uint64_t cycle){
-      __unused (cycle);
-      --perf_mem_pending_reads_;
-    });
+  // set up memory profiling; the counters cover every partition's memory
+  for (auto& memsim : memsims_) {
+    for (uint32_t i = 0; i < VX_CFG_L3_MEM_PORTS; ++i) {
+      memsim->mem_req_in.at(i).tx_callback([&](const MemReq& req, uint64_t cycle){
+        __unused (cycle);
+        perf_mem_reads_  += !req.is_write();
+        perf_mem_writes_ += req.is_write();
+        perf_mem_pending_reads_ += !req.is_write();
+      });
+      memsim->mem_rsp_out.at(i).tx_callback([&](const MemRsp&, uint64_t cycle){
+        __unused (cycle);
+        --perf_mem_pending_reads_;
+      });
+    }
   }
 
 #ifndef NDEBUG
@@ -301,7 +431,10 @@ ProcessorImpl::~ProcessorImpl() {
 
 void ProcessorImpl::attach_ram(RAM* ram) {
   ram_ = ram;
-  memsim_->attach_ram(ram);
+  // every partition's memory backs onto the one RAM: a single address space
+  for (auto& memsim : memsims_) {
+    memsim->attach_ram(ram);
+  }
 #ifdef VX_CFG_EXT_RTU_ENABLE
   rtu::raylog::attach_ram(ram);
 #endif
@@ -367,9 +500,18 @@ void ProcessorImpl::flush_caches(bool l1_only) {
     SimPlatform::instance().tick();
   }
 
-  // L3 cache (single instance at processor level).
-  l3cache_->flush_begin(l1_only);
-  while (!l3cache_->flush_done() || !SimPlatform::instance().idle()) {
+  // L3 caches: the single hub L3, or every memory partition's.
+  for (auto& l3cache : l3caches_) {
+    l3cache->flush_begin(l1_only);
+  }
+  while (true) {
+    bool all_done = true;
+    for (auto& l3cache : l3caches_) {
+      all_done &= l3cache->flush_done();
+    }
+    if (all_done && SimPlatform::instance().idle()) {
+      break;
+    }
     SimPlatform::instance().tick();
   }
 }
@@ -395,8 +537,19 @@ int ProcessorImpl::run() {
     busy_start[i] = core_busy(i);
   }
   uint64_t start_cycle = SimPlatform::instance().cycles();
-  for (auto& l : data_req_links_) l->clear_stats();
-  for (auto& l : data_rsp_links_) l->clear_stats();
+  for (auto& path : data_req_links_) {
+    for (auto& l : path) {
+      l->clear_stats();
+    }
+  }
+  for (auto& path : data_rsp_links_) {
+    for (auto& l : path) {
+      l->clear_stats();
+    }
+  }
+  if (mem_router_) {
+    mem_router_->clear_launch_stats();
+  }
 
   bool done;
   int exitcode = 0;
@@ -454,10 +607,18 @@ int ProcessorImpl::run() {
               << ", links=" << data_req_links_.size() << std::endl;
   }
   // Per-link traffic for this launch. req kinds: rd (LD), wr (ST), amo, other.
-  // rsp: read responses. Each pair is messages/bytes.
+  // rsp: read responses. Each pair is messages/bytes. Every crossing of a path
+  // carries the same messages, counted once; bandwidth stalls add up over them.
   for (uint32_t k = 0; k < data_req_links_.size(); ++k) {
-    const auto& q = data_req_links_[k]->stats();
-    const auto& r = data_rsp_links_[k]->stats();
+    const auto& q = data_req_links_[k].front()->stats();
+    const auto& r = data_rsp_links_[k].front()->stats();
+    uint64_t q_stall = 0, r_stall = 0;
+    for (auto& l : data_req_links_[k]) {
+      q_stall += l->stats().bw_stall_cycles;
+    }
+    for (auto& l : data_rsp_links_[k]) {
+      r_stall += l->stats().bw_stall_cycles;
+    }
     // Links are created cluster-major, one per L2 memory port.
     std::cout << "DATALINK: link=" << k
               << " cluster=" << (k / VX_CFG_L2_MEM_PORTS)
@@ -467,8 +628,31 @@ int ProcessorImpl::run() {
               << " req_amo=" << q.msgs[2] << "/" << q.bytes[2]
               << " req_other=" << q.msgs[3] << "/" << q.bytes[3]
               << " rsp_rd=" << r.msgs[0] << "/" << r.bytes[0]
-              << " req_bw_stall=" << q.bw_stall_cycles
-              << " rsp_bw_stall=" << r.bw_stall_cycles << std::endl;
+              << " req_bw_stall=" << q_stall
+              << " rsp_bw_stall=" << r_stall << std::endl;
+  }
+
+  // Per-chiplet memory: this launch's requests from each chiplet's L2 by the
+  // home of their page, and the pages homed at each chiplet so far. Always
+  // decimal: the host program shares std::cout and may have left it in hex.
+  if constexpr (VX_CFG_CHIPLET_MEMORY != 0) {
+    auto flags = std::cout.flags();
+    std::cout << std::dec << "MEMHOME: mode=per-chiplet"
+              << ", placement=" << ((VX_CFG_MEM_PLACEMENT == 1) ? "first-touch" : "interleaved")
+              << ", page_size=" << VX_CFG_MEM_PAGE_SIZE
+              << ", remote_hops=" << VX_CFG_MEM_REMOTE_HOPS
+              << ", partitions=" << MEM_PARTITIONS << std::endl;
+    const auto& stats = mem_router_->stats();
+    for (uint32_t k = 0; k < stats.size(); ++k) {
+      const auto& s = stats[k];
+      std::cout << "MEMHOME: chiplet=" << k
+                << " pages=" << s.pages
+                << " local_rd=" << s.local_rd
+                << " local_wr=" << s.local_wr
+                << " remote_rd=" << s.remote_rd
+                << " remote_wr=" << s.remote_wr << std::endl;
+    }
+    std::cout.flags(flags);
   }
 
   return exitcode;
@@ -521,6 +705,15 @@ void ProcessorImpl::launch_reset() {
   while (!cp_llc_port_->idle()) {
     SimPlatform::instance().tick();
   }
+  // Under first touch, DMA to a page no chiplet has referenced yet goes around
+  // the caches to one partition's DRAM. The kernel may home that page at
+  // another partition and fill it from that partition's DRAM, a path with no
+  // ordering against the first: those writes must have landed before it starts.
+  if constexpr (VX_CFG_CHIPLET_MEMORY != 0 && VX_CFG_MEM_PLACEMENT == 1) {
+    while (!SimPlatform::instance().idle()) {
+      SimPlatform::instance().tick();
+    }
+  }
   SimPlatform::instance().reset_launch();
   platform_reset_ = true;
   // The perf_mem_* counters survive: the MPM counters run from device reset.
@@ -531,7 +724,9 @@ void ProcessorImpl::llc_keep_lines() {
   if constexpr (CP_ON_L2 != 0) {
     clusters_.at(0)->l2_keep_lines();
   } else {
-    l3cache_->keep_lines();
+    for (auto& l3cache : l3caches_) {
+      l3cache->keep_lines();
+    }
   }
 }
 
@@ -622,8 +817,8 @@ int ProcessorImpl::dcr_write(uint32_t addr, uint32_t value) {
 int ProcessorImpl::dcr_read(uint32_t addr, uint32_t tag, uint32_t* value) {
   if (addr == VX_DCR_BASE_CACHE_FLUSH) {
     // After flush_caches() returns every dirty line of the flushed levels has
-    // reached memsim_'s backing RAM; an L1-only flush leaves the shared
-    // last-level cache in place.
+    // reached the backing RAM; an L1-only flush leaves the shared last-level
+    // cache in place.
     this->flush_caches(flush_l1_only_);
     *value = 0;
     return 0;
@@ -675,8 +870,13 @@ ProcessorImpl::PerfStats ProcessorImpl::perf_stats() const {
   perf.mem_reads   = perf_mem_reads_;
   perf.mem_writes  = perf_mem_writes_;
   perf.mem_latency = perf_mem_latency_;
-  perf.l3cache     = l3cache_->perf_stats();
-  perf.memsim      = memsim_->perf_stats();
+  // summed over the memory partitions
+  for (auto& l3cache : l3caches_) {
+    perf.l3cache += l3cache->perf_stats();
+  }
+  for (auto& memsim : memsims_) {
+    perf.memsim += memsim->perf_stats();
+  }
 #ifdef VX_CFG_VM_ENABLE
   perf.ptw         = dev_ptw_->perf_stats();
 #endif

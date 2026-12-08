@@ -95,7 +95,8 @@ public:
 
 			std::shared_ptr<mem_block_t> rsp_data;
 			if (ram_) {
-				uint64_t line_addr = mem_req.addr & ~uint64_t(VX_CFG_MEM_BLOCK_SIZE - 1);
+				uint64_t ram_addr = config_.ram_addr ? config_.ram_addr(mem_req.addr) : mem_req.addr;
+				uint64_t line_addr = ram_addr & ~uint64_t(VX_CFG_MEM_BLOCK_SIZE - 1);
 				// Cache fills/writebacks are simulator-internal traffic and
 				// don't carry the kernel's intent (e.g. a write-back cache
 				// reads a write-only buffer to fill the line on write-miss,

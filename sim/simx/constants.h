@@ -143,6 +143,33 @@ inline constexpr uint32_t L3_CACHE_REQS    = VX_CFG_L3_NUM_REQS + CP_ON_L3;
 // one last-level cache word per DMA request
 inline constexpr uint32_t CP_MEM_DATA_SIZE = (CP_ON_L2 != 0) ? VX_CFG_L1_LINE_SIZE : VX_CFG_L2_SECTOR_SIZE;
 
+// Memory partitions, each an L3 in front of its own DRAM: one per cluster with
+// per-chiplet memory, the single hub memory otherwise.
+inline constexpr uint32_t MEM_PARTITIONS    = (VX_CFG_CHIPLET_MEMORY != 0) ? VX_CFG_NUM_CLUSTERS : 1;
+inline constexpr uint32_t L3_PARTITION_SIZE = VX_CFG_L3_SIZE / MEM_PARTITIONS;
+inline constexpr uint32_t L3_SET_BYTES      = VX_CFG_L3_NUM_WAYS * VX_CFG_L3_LINE_SIZE * VX_CFG_L3_NUM_BANKS;
+static_assert(VX_CFG_CHIPLET_MEMORY == 0 || VX_CFG_CHIPLET_MEMORY == 1,
+              "VX_CFG_CHIPLET_MEMORY is 0 (hub memory) or 1 (per-chiplet memory)");
+static_assert(VX_CFG_CHIPLET_MEMORY == 0 || VX_CFG_L3_ENABLED != 0,
+              "per-chiplet memory builds each chiplet's memory-side cache from the L3: enable the L3");
+static_assert(VX_CFG_CHIPLET_MEMORY == 0
+              || ((VX_CFG_L3_SIZE % MEM_PARTITIONS) == 0 && (L3_PARTITION_SIZE % L3_SET_BYTES) == 0
+                  && ispow2(L3_PARTITION_SIZE / L3_SET_BYTES)),
+              "per-chiplet memory splits the L3 evenly: VX_CFG_L3_SIZE / VX_CFG_NUM_CLUSTERS must be a "
+              "power-of-two number of sets (VX_CFG_L3_NUM_WAYS x VX_CFG_L3_LINE_SIZE x VX_CFG_L3_NUM_BANKS bytes)");
+static_assert(VX_CFG_CHIPLET_MEMORY == 0 || VX_CFG_MEM_PLACEMENT == 0 || VX_CFG_MEM_PLACEMENT == 1,
+              "VX_CFG_MEM_PLACEMENT is 0 (interleaved) or 1 (first touch)");
+static_assert(VX_CFG_CHIPLET_MEMORY == 0
+              || (ispow2(VX_CFG_MEM_PAGE_SIZE) && VX_CFG_MEM_PAGE_SIZE >= VX_CFG_MEM_BLOCK_SIZE),
+              "VX_CFG_MEM_PAGE_SIZE must be a power of two of at least VX_CFG_MEM_BLOCK_SIZE");
+static_assert(VX_CFG_CHIPLET_MEMORY == 0 || VX_CFG_MEM_REMOTE_HOPS >= 1,
+              "a remote access crosses the data link at least once each way (VX_CFG_MEM_REMOTE_HOPS >= 1)");
+static_assert(MEM_PARTITIONS <= 64, "per-chiplet memory supports at most 64 partitions");
+#ifdef VX_CFG_VM_ENABLE
+static_assert(VX_CFG_CHIPLET_MEMORY == 0,
+              "per-chiplet memory does not model the device page-table walker: disable VM");
+#endif
+
 inline constexpr uint32_t PER_ISSUE_WARPS = VX_CFG_NUM_WARPS / VX_CFG_ISSUE_WIDTH;
 inline constexpr uint32_t ISSUE_WIS_BITS  = log2ceil(PER_ISSUE_WARPS);
 

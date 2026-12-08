@@ -1,0 +1,441 @@
+// Copyright © 2019-2026
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+// CS254A chiplet study: per-chiplet memory. Each cluster (chiplet) owns a
+// memory partition, an L3 in front of its own DRAM, and every page of the one
+// global address space has a single home partition. MemHomeRouter takes every
+// request bound for memory to its page's home; MemHomeReturn brings the
+// partitions' responses back to the requesters.
+//
+// A requester lane is one cluster L2 memory port (cluster-major), then the
+// command processor's DMA port when there is one. Partition h serves lane k on
+// its input slot k, so a response finds its requester by its slot alone.
+
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <unordered_map>
+#include <vector>
+#include "types.h"
+#include "debug.h"
+
+namespace vortex {
+
+// Interleaved placement homes page p at partition p % N. A partition then
+// holds every N-th page; it addresses them in a dense local space, as a memory
+// controller that drops the partition-select bits does, so its cache sets and
+// banks and its DRAM rows all stay in use.
+struct PageInterleave {
+  uint32_t partitions;
+  uint32_t page_bits;
+
+  uint32_t home(uint64_t addr) const {
+    return uint32_t((addr >> page_bits) % partitions);
+  }
+
+  uint64_t to_local(uint64_t addr) const {
+    uint64_t offset = addr & ((uint64_t(1) << page_bits) - 1);
+    return (((addr >> page_bits) / partitions) << page_bits) | offset;
+  }
+
+  uint64_t to_global(uint64_t local, uint32_t partition) const {
+    uint64_t offset = local & ((uint64_t(1) << page_bits) - 1);
+    return ((((local >> page_bits) * partitions) + partition) << page_bits) | offset;
+  }
+};
+
+// A request bound for a partition carries a fence-token bit below its tag and
+// the partition answers with the tag unchanged, so the return side tells a
+// token's answer from a data response without state shared with the router.
+inline uint32_t home_tag(uint32_t tag, bool token) {
+  __assert((tag >> 31) == 0, "home tag overflow");
+  return (tag << 1) | (token ? 1u : 0u);
+}
+
+inline bool home_tag_token(uint64_t tag) {
+  return (tag & 1) != 0;
+}
+
+inline uint64_t home_tag_strip(uint64_t tag) {
+  return tag >> 1;
+}
+
+// Owns the page-home table: every request from a chiplet or the command
+// processor passes through here on its way to memory. A fence token goes to
+// every partition, behind the lane's earlier requests to each.
+class MemHomeRouter : public SimObject<MemHomeRouter> {
+public:
+  using Ptr = std::shared_ptr<MemHomeRouter>;
+
+  struct Config {
+    uint32_t partitions;   // one per cluster
+    uint32_t ports;        // L2 memory ports per cluster
+    bool     cp_lane;      // the command processor's DMA lane follows the cluster lanes
+    bool     first_touch;  // placement: first touch, else interleaved
+    uint32_t page_bits;
+    bool     remote_path;  // remote requests cross a data link
+  };
+
+  struct ChipletStats {
+    uint64_t pages = 0;     // distinct pages referenced so far that are homed here
+    uint64_t local_rd = 0;  // requests from this chiplet, by the home of their page
+    uint64_t local_wr = 0;
+    uint64_t remote_rd = 0;
+    uint64_t remote_wr = 0;
+  };
+
+  std::vector<SimChannel<MemReq>> ReqIn;      // per lane
+  std::vector<SimChannel<MemReq>> ReqOut;     // per partition and lane: partition * lanes + lane
+  std::vector<SimChannel<MemReq>> RemoteOut;  // per cluster lane, into its remote path
+  std::vector<SimChannel<MemReq>> RemoteIn;   // per cluster lane, out of its remote path
+
+  MemHomeRouter(const SimContext& ctx, const char* name, const Config& config)
+    : SimObject<MemHomeRouter>(ctx, name)
+    // one entry: an L2 port finds the router full as soon as it holds a
+    // request its partition cannot take yet, as it would find the partition
+    , ReqIn(lanes_of(config), SimChannel<MemReq>(this, 1))
+    , ReqOut(config.partitions * lanes_of(config), this)
+    , RemoteOut(config.remote_path ? config.partitions * config.ports : 0, this)
+    , RemoteIn(config.remote_path ? config.partitions * config.ports : 0, SimChannel<MemReq>(this, 1))
+    , config_(config)
+    , lanes_(lanes_of(config))
+    , interleave_{config.partitions, config.page_bits}
+    , remote_home_(RemoteIn.size())
+    , token_sent_(lanes_, 0)
+    , stats_(config.partitions) {
+    __assert(config.partitions <= 64, "too many memory partitions");
+  }
+
+  static uint32_t lanes_of(const Config& config) {
+    return config.partitions * config.ports + (config.cp_lane ? 1 : 0);
+  }
+
+  const std::vector<ChipletStats>& stats() const {
+    return stats_;
+  }
+
+  // Page counts span the process; the request counts restart each launch.
+  void clear_launch_stats() {
+    for (auto& s : stats_) {
+      s.local_rd = s.local_wr = s.remote_rd = s.remote_wr = 0;
+    }
+  }
+
+protected:
+  void on_reset() {
+    // The home table outlives every reset: a page never moves.
+    for (auto& q : remote_home_) {
+      q.clear();
+    }
+    std::fill(token_sent_.begin(), token_sent_.end(), 0);
+  }
+
+  void on_tick() {
+    // remote requests back from their data link, each to its home
+    for (uint32_t k = 0; k < RemoteIn.size(); ++k) {
+      auto& in = RemoteIn.at(k);
+      if (in.empty()) {
+        continue;
+      }
+      uint32_t h = remote_home_.at(k).front();
+      if (ReqOut.at(h * lanes_ + k).try_send(in.peek(), 0)) {
+        DT(3, this->name() << " remote-req" << k << "->" << h << ": " << in.peek());
+        in.pop();
+        remote_home_.at(k).pop_front();
+      }
+    }
+    // Lanes reach memory in parallel; the order they are served in a cycle only
+    // decides which chiplet places a page two of them first reference in the
+    // same cycle, so it rotates and no chiplet wins every tie.
+    uint32_t first = uint32_t(SimPlatform::instance().cycles() % lanes_);
+    for (uint32_t n = 0; n < lanes_; ++n) {
+      uint32_t k = (first + n) % lanes_;
+      auto& in = ReqIn.at(k);
+      if (in.empty()) {
+        continue;
+      }
+      const auto& req = in.peek();
+      bool sent = req.flags.flush ? this->broadcast(k, req)
+                : this->is_cp(k)  ? this->route_cp(req)
+                                  : this->route(k, req);
+      if (sent) {
+        in.pop();
+      }
+    }
+    bool idle = true;
+    for (auto& in : ReqIn) {
+      idle &= (in.size() == 0);
+    }
+    for (auto& in : RemoteIn) {
+      idle &= (in.size() == 0);
+    }
+    if (idle) {
+      this->tick_sleep();
+    }
+  }
+
+private:
+  bool is_cp(uint32_t lane) const {
+    return config_.cp_lane && (lane + 1 == lanes_);
+  }
+
+  uint64_t page_of(uint64_t addr) const {
+    return addr >> config_.page_bits;
+  }
+
+  // Interleaved partitions see their dense local space; a first-touch page can
+  // be homed anywhere, so its partition sees the global address.
+  uint64_t home_addr(uint64_t addr) const {
+    return config_.first_touch ? addr : interleave_.to_local(addr);
+  }
+
+  // A remote request with a data link leaves on its lane's remote path; every
+  // other one goes straight to its home's slot for the lane.
+  bool send(uint32_t lane, uint32_t home, bool remote, const MemReq& req) {
+    if (remote && config_.remote_path) {
+      if (!RemoteOut.at(lane).try_send(req, 0)) {
+        return false;
+      }
+      remote_home_.at(lane).push_back(home);
+    } else if (!ReqOut.at(home * lanes_ + lane).try_send(req, 0)) {
+      return false;
+    }
+    DT(3, this->name() << " req" << lane << "->" << home << (remote ? " remote" : "") << ": " << req);
+    return true;
+  }
+
+  // A chiplet's request: the first reference to a page places it.
+  bool route(uint32_t lane, const MemReq& req) {
+    uint32_t chiplet = lane / config_.ports;
+    uint64_t page = this->page_of(req.addr);
+    auto it = home_.find(page);
+    bool placed = (it != home_.end());
+    uint32_t home = placed ? it->second
+                  : config_.first_touch ? chiplet
+                  : interleave_.home(req.addr);
+    bool remote = (home != chiplet);
+    MemReq out(req);
+    out.addr = this->home_addr(req.addr);
+    out.tag = home_tag(req.tag, false);
+    if (!this->send(lane, home, remote, out)) {
+      return false;
+    }
+    if (!placed) {
+      home_.emplace(page, home);
+      ++stats_.at(home).pages;
+    }
+    auto& s = stats_.at(chiplet);
+    if (req.op == MemOp::LD) {
+      ++(remote ? s.remote_rd : s.local_rd);
+    } else if (memop_is_write(req.op) || memop_is_atomic(req.op)) {
+      ++(remote ? s.remote_wr : s.local_wr);
+    }
+    return true;
+  }
+
+  // DMA reaches a page's home at no link cost and never places a page. Before
+  // first touch has placed one, its DMA goes around every cache: a line cached
+  // now would sit in a partition that may not become the page's home.
+  bool route_cp(const MemReq& req) {
+    MemReq out(req);
+    out.tag = home_tag(req.tag, false);
+    uint32_t home;
+    if (config_.first_touch) {
+      auto it = home_.find(this->page_of(req.addr));
+      if (it != home_.end()) {
+        home = it->second;
+      } else {
+        home = interleave_.home(req.addr);
+        out.flags.io = 1;
+      }
+    } else {
+      home = interleave_.home(req.addr);
+      out.addr = interleave_.to_local(req.addr);
+    }
+    return this->send(lanes_ - 1, home, false, out);
+  }
+
+  // A fence token: one copy per partition, at most one onto the lane's remote
+  // path per cycle. The token holds the lane until every copy has left.
+  bool broadcast(uint32_t lane, const MemReq& token) {
+    bool from_cp = this->is_cp(lane);
+    uint32_t chiplet = from_cp ? 0 : lane / config_.ports;
+    uint64_t& sent = token_sent_.at(lane);
+    bool path_used = false;
+    for (uint32_t h = 0; h < config_.partitions; ++h) {
+      if (sent & (1ull << h)) {
+        continue;
+      }
+      bool remote = !from_cp && (h != chiplet);
+      if (remote && config_.remote_path && path_used) {
+        continue;
+      }
+      MemReq out(token);
+      out.tag = home_tag(token.tag, true);
+      if (this->send(lane, h, remote, out)) {
+        sent |= 1ull << h;
+        path_used |= remote && config_.remote_path;
+      }
+    }
+    uint64_t all = (config_.partitions < 64) ? ((1ull << config_.partitions) - 1) : ~0ull;
+    if (sent != all) {
+      return false;
+    }
+    sent = 0;
+    return true;
+  }
+
+  Config config_;
+  uint32_t lanes_;
+  PageInterleave interleave_;
+  std::unordered_map<uint64_t, uint32_t> home_;    // page -> home, once referenced by a chiplet
+  std::vector<std::deque<uint32_t>> remote_home_;  // per lane, the homes of its requests on the remote path
+  std::vector<uint64_t> token_sent_;               // per lane, partitions holding a copy of its head token
+  std::vector<ChipletStats> stats_;
+
+  friend class SimObject<MemHomeRouter>;
+};
+
+// Returns each partition's responses to the lane of the slot they left on: a
+// remote one over the lane's remote path first. A fence token is answered once,
+// after its last partition answered. Built to tick ahead of the clusters, so a
+// local response reaches its L2 on the cycle it would from an L3 wired to it.
+class MemHomeReturn : public SimObject<MemHomeReturn> {
+public:
+  using Ptr = std::shared_ptr<MemHomeReturn>;
+
+  struct Config {
+    uint32_t partitions;
+    uint32_t ports;
+    bool     cp_lane;
+    bool     remote_path;
+  };
+
+  std::vector<SimChannel<MemRsp>> RspIn;      // per partition and lane: partition * lanes + lane
+  std::vector<SimChannel<MemRsp>> RspOut;     // per lane
+  std::vector<SimChannel<MemRsp>> RemoteOut;  // per cluster lane, into its remote path
+  std::vector<SimChannel<MemRsp>> RemoteIn;   // per cluster lane, out of its remote path
+
+  MemHomeReturn(const SimContext& ctx, const char* name, const Config& config)
+    : SimObject<MemHomeReturn>(ctx, name)
+    , RspIn(config.partitions * lanes_of(config), this)
+    , RspOut(lanes_of(config), this)
+    , RemoteOut(config.remote_path ? config.partitions * config.ports : 0, this)
+    , RemoteIn(config.remote_path ? config.partitions * config.ports : 0, this)
+    , config_(config)
+    , lanes_(lanes_of(config))
+    , answers_(lanes_, 0)
+    , remote_rr_(RemoteOut.size(), 0)
+    , deliver_rr_(lanes_, 0) {}
+
+  static uint32_t lanes_of(const Config& config) {
+    return config.partitions * config.ports + (config.cp_lane ? 1 : 0);
+  }
+
+protected:
+  void on_reset() {
+    std::fill(answers_.begin(), answers_.end(), 0);
+    std::fill(remote_rr_.begin(), remote_rr_.end(), 0);
+    std::fill(deliver_rr_.begin(), deliver_rr_.end(), 0);
+  }
+
+  void on_tick() {
+    for (uint32_t k = 0; k < lanes_; ++k) {
+      bool cluster_lane = (k < config_.partitions * config_.ports);
+      uint32_t chiplet = cluster_lane ? k / config_.ports : 0;
+      bool via_path = cluster_lane && config_.remote_path;
+      if (via_path) {
+        this->enter_remote_path(k, chiplet);
+      }
+      // the lane's sources: its local partition and its remote path's output,
+      // or every partition when nothing crosses a remote path
+      uint32_t num_sources = via_path ? 2 : config_.partitions;
+      uint32_t first = deliver_rr_.at(k);
+      for (uint32_t n = 0; n < num_sources; ++n) {
+        uint32_t s = (first + n) % num_sources;
+        auto& src = !via_path ? RspIn.at(s * lanes_ + k)
+                  : (s == 0)  ? RspIn.at(chiplet * lanes_ + k)
+                              : RemoteIn.at(k);
+        bool delivered = false;
+        while (!src.empty() && this->deliver(k, src)) {
+          delivered = true;
+        }
+        if (delivered) {
+          deliver_rr_.at(k) = (s + 1) % num_sources;
+        }
+      }
+    }
+    bool idle = true;
+    for (auto& in : RspIn) {
+      idle &= (in.size() == 0);
+    }
+    for (auto& in : RemoteIn) {
+      idle &= (in.size() == 0);
+    }
+    if (idle) {
+      this->tick_sleep();
+    }
+  }
+
+private:
+  // One response a cycle onto the lane's remote path, round robin over the
+  // remote partitions.
+  void enter_remote_path(uint32_t lane, uint32_t chiplet) {
+    uint32_t& rr = remote_rr_.at(lane);
+    for (uint32_t n = 0; n < config_.partitions; ++n) {
+      uint32_t h = (rr + n) % config_.partitions;
+      auto& in = RspIn.at(h * lanes_ + lane);
+      if (h == chiplet || in.empty()) {
+        continue;
+      }
+      if (RemoteOut.at(lane).try_send(in.peek(), 0)) {
+        in.pop();
+        rr = (h + 1) % config_.partitions;
+      }
+      return;
+    }
+  }
+
+  bool deliver(uint32_t lane, SimChannel<MemRsp>& src) {
+    const auto& rsp = src.peek();
+    bool token = home_tag_token(rsp.tag);
+    if (token && answers_.at(lane) + 1 < config_.partitions) {
+      ++answers_.at(lane);
+      src.pop();
+      return true;
+    }
+    MemRsp out(rsp);
+    out.tag = home_tag_strip(rsp.tag);
+    if (!RspOut.at(lane).try_send(out, 0)) {
+      return false;
+    }
+    DT(3, this->name() << " rsp" << lane << ": " << out);
+    if (token) {
+      answers_.at(lane) = 0;
+    }
+    src.pop();
+    return true;
+  }
+
+  Config config_;
+  uint32_t lanes_;
+  std::vector<uint32_t> answers_;     // per lane, partitions that answered its token so far
+  std::vector<uint32_t> remote_rr_;
+  std::vector<uint32_t> deliver_rr_;
+
+  friend class SimObject<MemHomeReturn>;
+};
+
+} // namespace vortex
