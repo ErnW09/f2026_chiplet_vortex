@@ -155,13 +155,6 @@ void Kmu::start() {
   ctx_id_ += 1;
   cluster_locked_ = false;
   this->clear_boundary_stats();
-  if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
-    // a grid-less launch has nothing to complete
-    if (!running_) {
-      finished_     = true;
-      finish_cycle_ = SimPlatform::instance().cycles();
-    }
-  }
   if (running_) {
     cta_id_          = 0;
     group_idx_       = 0;
@@ -196,6 +189,15 @@ void Kmu::start() {
     }
     if (running_)
       this->tick_wake();
+  }
+  if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
+    // A launch with nothing to issue has nothing to complete. Decided after
+    // mode 3 has counted its groups: a grid with no whole group leaves the
+    // KMU asleep, so it could not mark itself finished later.
+    if (!running_) {
+      finished_     = true;
+      finish_cycle_ = SimPlatform::instance().cycles();
+    }
   }
 }
 
