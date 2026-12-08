@@ -59,9 +59,10 @@ public:
   static constexpr uint32_t LAUNCH_CREDITS = VX_CFG_KMU_LAUNCH_CREDITS;
   static_assert(LAUNCH_CREDITS >= 1, "a core needs at least one launch credit");
 
-  // chiplet_id / num_chiplets matter only when VX_CFG_CHIPLET_DISPATCH != 0:
-  // the KMU then walks the whole grid but issues only the CTA groups its
-  // chiplet owns (see VX_config.toml). Otherwise it issues every group.
+  // chiplet_id / num_chiplets matter only when VX_CFG_CHIPLET_DISPATCH != 0.
+  // Modes 1 and 2: the KMU walks the whole grid but issues only the CTA
+  // groups its chiplet owns. Mode 3: the one central KMU's lanes are split
+  // evenly among num_chiplets, in order (see VX_config.toml).
   Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
       uint32_t chiplet_id = 0, uint32_t num_chiplets = 1);
 
@@ -88,6 +89,11 @@ public:
   // CTAs this KMU issued in the current launch (per-chiplet check).
   uint64_t issued() const { return issued_; }
 
+  // Mode 3, current launch: CTAs issued to each chiplet's cores, and how many
+  // of those came from another chiplet's share.
+  const std::vector<uint64_t>& chiplet_ctas() const { return chiplet_ctas_; }
+  const std::vector<uint64_t>& chiplet_stolen() const { return chiplet_stolen_; }
+
 protected:
   void on_reset();
   void on_tick();
@@ -103,8 +109,21 @@ private:
   // of the grid.
   bool advance();
 
-  // Does this chiplet own CTA group `g`? Always true outside static mode.
+  // Does this chiplet own CTA group `g`? Always true outside modes 1 and 2.
   bool owns(uint32_t g) const;
+
+  // Mode 3: choose the target lane and the CTA group, and issue one CTA.
+  void tick_rebalance();
+
+  // Mode 3: take the next CTA group for a core of chiplet k (its own share
+  // first, else the end of the fullest pool). False when there is none.
+  bool take_group(uint32_t k, uint32_t* g, uint32_t* owner);
+
+  // Group at position j of chiplet k's share, in walk order.
+  uint32_t share_group(uint32_t k, uint32_t j) const;
+
+  // Point the walk at the start of CTA group g (random access).
+  void seek_group(uint32_t g);
 
   uint64_t PC_;
   uint64_t entry_;
@@ -137,6 +156,21 @@ private:
   uint32_t cluster_core_;
   // CTAs sent but not yet admitted by each core's dispatcher.
   std::vector<uint32_t> inflight_;
+  // Mode 3. A chiplet's share is positions [0, share_size) in walk order; the
+  // last pool_size of them may be stolen. The owner takes positions upward
+  // from next_own, thieves downward from steal_end.
+  std::vector<uint32_t> share_size_;
+  std::vector<uint32_t> pool_size_;
+  std::vector<uint32_t> next_own_;
+  std::vector<uint32_t> steal_end_;
+  // Two-level round-robin: over chiplets, then over each chiplet's lanes.
+  uint32_t rr_chiplet_;
+  std::vector<uint32_t> rr_lane_;
+  // Owner of the group being issued, and the groups issued so far.
+  uint32_t group_owner_;
+  uint32_t groups_issued_;
+  std::vector<uint64_t> chiplet_ctas_;
+  std::vector<uint64_t> chiplet_stolen_;
 
   friend class SimObject<Kmu>;
 };
