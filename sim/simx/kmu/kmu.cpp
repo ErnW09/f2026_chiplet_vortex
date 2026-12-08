@@ -37,6 +37,7 @@ Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
   // Room for every outstanding credit, so a long control link never holds a
   // credit back on the core side.
   , credit_in(num_cores, SimChannel<uint8_t>(this, LAUNCH_CREDITS))
+  , done_in(num_cores, SimChannel<uint64_t>(this))
   , PC_(0)
   , entry_(0)
   , param_(0)
@@ -64,6 +65,12 @@ Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
   , groups_issued_(0)
   , chiplet_ctas_(num_chiplets, 0)
   , chiplet_stolen_(num_chiplets, 0)
+  , credits_rcvd_(0)
+  , completed_(0)
+  , completed_lane_(num_cores, 0)
+  , last_retire_(0)
+  , finished_(false)
+  , finish_cycle_(0)
 {
   assert(num_chiplets != 0 && (num_cores % num_chiplets) == 0);
   block_dim_[0]    = block_dim_[1]    = block_dim_[2]    = 1;
@@ -99,6 +106,16 @@ void Kmu::on_reset() {
   rr_lane_.assign(rr_lane_.size(), 0);
   group_owner_     = 0;
   groups_issued_   = 0;
+  this->clear_boundary_stats();
+}
+
+void Kmu::clear_boundary_stats() {
+  credits_rcvd_ = 0;
+  completed_    = 0;
+  completed_lane_.assign(completed_lane_.size(), 0);
+  last_retire_  = 0;
+  finished_     = false;
+  finish_cycle_ = 0;
 }
 
 void Kmu::dcr_write(uint32_t addr, uint32_t value) {
@@ -137,6 +154,14 @@ void Kmu::start() {
            && (cluster_dim_[2] > 0);
   ctx_id_ += 1;
   cluster_locked_ = false;
+  this->clear_boundary_stats();
+  if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
+    // a grid-less launch has nothing to complete
+    if (!running_) {
+      finished_     = true;
+      finish_cycle_ = SimPlatform::instance().cycles();
+    }
+  }
   if (running_) {
     cta_id_          = 0;
     group_idx_       = 0;
@@ -183,6 +208,24 @@ void Kmu::on_tick() {
       credits.pop();
       assert(inflight_[c] != 0);
       --inflight_[c];
+      ++credits_rcvd_;
+    }
+  }
+  if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
+    for (uint32_t c = 0; c < num_cores; ++c) {
+      auto& done = done_in.at(c);
+      while (!done.empty()) {
+        last_retire_ = std::max(last_retire_, done.peek());
+        done.pop();
+        ++completed_lane_[c];
+        ++completed_;
+      }
+    }
+    // Finished from the cycle the last completion is taken in. A share left
+    // empty by the static split finishes once its walk has passed the grid.
+    if (!finished_ && !running_ && completed_ == issued_) {
+      finished_     = true;
+      finish_cycle_ = SimPlatform::instance().cycles();
     }
   }
   if (!running_) {

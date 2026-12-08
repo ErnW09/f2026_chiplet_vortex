@@ -52,6 +52,11 @@ public:
   // rests on explicit slot accounting, not on transport back-pressure.
   std::vector<SimChannel<uint8_t>> credit_in;
 
+  // Per-core completion returns (VX_CFG_KERNEL_BOUNDARY): one message per CTA
+  // whose last warp has retired, separate from the admission credit. The
+  // payload is the retire cycle, kept for reporting only.
+  std::vector<SimChannel<uint64_t>> done_in;
+
   // Each core's launch buffer holds VX_CFG_KMU_LAUNCH_CREDITS CTAs it has not
   // yet admitted (2 in stock Vortex). A deeper buffer hides a longer control
   // link (VX_CFG_KMU_LINK_LATENCY), but commits work to a busy core early and
@@ -93,6 +98,17 @@ public:
   // of those came from another chiplet's share.
   const std::vector<uint64_t>& chiplet_ctas() const { return chiplet_ctas_; }
   const std::vector<uint64_t>& chiplet_stolen() const { return chiplet_stolen_; }
+  // Kernel-boundary accounting for the current launch, counted only with
+  // VX_CFG_KERNEL_BOUNDARY: credits and completions received (in total and
+  // per lane), the latest retire cycle reported, and whether, and from which
+  // cycle, this KMU has finished: its share of the grid issued and every CTA
+  // it issued reported complete.
+  uint64_t credits_received() const { return credits_rcvd_; }
+  uint64_t completed() const { return completed_; }
+  uint64_t completed(uint32_t lane) const { return completed_lane_.at(lane); }
+  uint64_t last_retire() const { return last_retire_; }
+  bool finished() const { return finished_; }
+  uint64_t finish_cycle() const { return finish_cycle_; }
 
 protected:
   void on_reset();
@@ -124,6 +140,7 @@ private:
 
   // Point the walk at the start of CTA group g (random access).
   void seek_group(uint32_t g);
+  void clear_boundary_stats();
 
   uint64_t PC_;
   uint64_t entry_;
@@ -171,6 +188,12 @@ private:
   uint32_t groups_issued_;
   std::vector<uint64_t> chiplet_ctas_;
   std::vector<uint64_t> chiplet_stolen_;
+  uint64_t credits_rcvd_;
+  uint64_t completed_;
+  std::vector<uint64_t> completed_lane_;
+  uint64_t last_retire_;
+  bool     finished_;
+  uint64_t finish_cycle_;
 
   friend class SimObject<Kmu>;
 };

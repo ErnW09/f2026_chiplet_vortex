@@ -24,6 +24,7 @@ CtaDispatcher::CtaDispatcher(const SimContext& ctx, const char* name, Core* core
   : SimObject<CtaDispatcher>(ctx, name)
   , bus_in(this, Kmu::LAUNCH_CREDITS)
   , credit_out(this)
+  , done_out(this)
   , core_(core)
   , num_threads_(VX_CFG_NUM_THREADS)
   , num_warps_(VX_CFG_NUM_WARPS)
@@ -65,6 +66,7 @@ void CtaDispatcher::on_reset() {
   tail_slot_  = 0;
   init_wait_  = 0;
   retiring_.clear();
+  done_pending_.clear();
   for (uint32_t i = 0; i < num_warps_; ++i) {
     slot_rem_warps_[i] = 0;
     wid_to_slot_[i]    = num_warps_;  // invalid
@@ -116,8 +118,20 @@ uint32_t CtaDispatcher::step(const WarpMask& active_warps, uint32_t* wids, cta_w
     }
     assert(slot_rem_warps_[retiring_[i].first] > 0);
     --slot_rem_warps_[retiring_[i].first];
+    if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
+      if (slot_rem_warps_[retiring_[i].first] == 0) {
+        done_pending_.push_back(now);
+      }
+    }
     retire_write |= (retiring_[i].second == now);
     retiring_.erase(retiring_.begin() + i);
+  }
+  if constexpr (VX_CFG_KERNEL_BOUNDARY != 0) {
+    // One completion per cycle, as on the credit return.
+    if (!done_pending_.empty() && !done_out.full()) {
+      done_out.send(done_pending_.front(), 0);
+      done_pending_.pop_front();
+    }
   }
 
   if (cta_done_) {
