@@ -790,7 +790,8 @@ void ProcessorImpl::end_kernel(uint64_t start_cycle) {
     b.credits     += k->credits_received();
     b.completions += k->completed();
   }
-  if (!b.local_view) {
+  if (VX_CFG_NUM_CLUSTERS == 1 || !b.local_view) {
+    // one die, or a central KMU that hears every completion itself
     b.kernel_end = last_finish;
   } else if constexpr (VX_CFG_LOCAL_BARRIER == 0) {
     b.kernel_end = last_finish + 2 * L;
@@ -819,15 +820,19 @@ void ProcessorImpl::print_boundary() const {
   // descriptor. Local view: launch lanes, credits and completions are on-die,
   // the descriptor goes once to each chiplet, and the barrier sends a done and
   // a go per chiplet through the hub (or the host interface on the hub), or a
-  // done from each chiplet to each other chiplet over direct links. Part of
-  // run()'s launch report, which prints in decimal.
+  // done from each chiplet to each other chiplet over direct links. With one
+  // cluster there is no die to cross: the mode is monolithic and every count
+  // is 0. Part of run()'s launch report, which prints in decimal.
+  constexpr bool monolithic = (VX_CFG_NUM_CLUSTERS == 1);
   const auto& b = boundary_;
   uint64_t C = kmus_.size();
   uint64_t barrier = 0;
-  if (b.local_view) {
+  if (b.local_view && !monolithic) {
     barrier = (VX_CFG_LOCAL_BARRIER == 1) ? C * (C - 1) : 2 * C;
   }
-  const char* mode = !b.local_view ? "coordinator"
+  bool central = !b.local_view && !monolithic;
+  const char* mode = monolithic ? "monolithic"
+                   : !b.local_view ? "coordinator"
                    : (VX_CFG_LOCAL_BARRIER == 0) ? "hub"
                    : (VX_CFG_LOCAL_BARRIER == 1) ? "direct" : "host";
   std::cout << "BOUNDARY: mode=" << mode
@@ -840,11 +845,11 @@ void ProcessorImpl::print_boundary() const {
     std::cout << ", incomplete=1";
   }
   std::cout << std::endl;
-  std::cout << "CTRLLINK: cta=" << (b.local_view ? 0 : b.ctas)
-            << ", credit=" << (b.local_view ? 0 : b.credits)
-            << ", completion=" << (b.local_view ? 0 : b.completions)
+  std::cout << "CTRLLINK: cta=" << (central ? b.ctas : 0)
+            << ", credit=" << (central ? b.credits : 0)
+            << ", completion=" << (central ? b.completions : 0)
             << ", barrier=" << barrier
-            << ", descriptor=" << (b.local_view ? C : 0) << std::endl;
+            << ", descriptor=" << ((b.local_view && !monolithic) ? C : 0) << std::endl;
 }
 
 void ProcessorImpl::cp_mem_write(uint64_t addr, const void* src, uint64_t size, bool noalloc) {

@@ -394,7 +394,13 @@ VX_CFG_KMU_LAUNCH_CREDITS = 2
 # links (1 crossing), 2 is a round trip to the host of HOST_RTT cycles
 # (2000 = 5 us at 400 MHz). LOCAL_BARRIER and HOST_RTT apply to local view
 # only, where the launch lanes stay on-die and VX_CFG_KMU_LINK_LATENCY is used
-# for the barrier alone. Each launch then prints BOUNDARY and CTRLLINK lines.
+# for the barrier alone. Each launch then prints BOUNDARY and CTRLLINK lines:
+# mode coordinator (a central KMU with 2 or more clusters, even with
+# KMU_LINK_LATENCY 1, a coordinator with a free link), hub, direct or host
+# (local view), or monolithic with one cluster, where nothing crosses a die,
+# the kernel ends when its KMU has heard every completion, and every CTRLLINK
+# count is 0. A launch cut short before the kernel ended (a page fault) prints
+# boundary_cycles=0 and incomplete=1.
 VX_CFG_KERNEL_BOUNDARY = 0
 VX_CFG_LOCAL_BARRIER = 0
 VX_CFG_HOST_RTT = 2000
