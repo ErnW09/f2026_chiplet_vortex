@@ -72,7 +72,13 @@ Kmu::Kmu(const SimContext& ctx, const char* name, uint32_t num_cores,
   , finished_(false)
   , finish_cycle_(0)
 {
-  assert(num_chiplets != 0 && (num_cores % num_chiplets) == 0);
+  assert(num_chiplets != 0);
+  if constexpr (VX_CFG_CHIPLET_DISPATCH == 3) {
+    // Mode 3 splits the central KMU's lanes evenly among the chiplets. A
+    // local-view KMU (modes 1 and 2) has only its own cluster's lanes, and
+    // mode 0 does not split them, so the rule does not apply there.
+    assert((num_cores % num_chiplets) == 0);
+  }
   block_dim_[0]    = block_dim_[1]    = block_dim_[2]    = 1;
   grid_dim_[0]     = grid_dim_[1]     = grid_dim_[2]     = 1;
   cluster_dim_[0]  = cluster_dim_[1]  = cluster_dim_[2]  = 1;
