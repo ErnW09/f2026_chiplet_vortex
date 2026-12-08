@@ -91,8 +91,8 @@ public:
     bool     cp_lane;      // the command processor's DMA lane follows the cluster lanes
     bool     first_touch;  // placement: first touch, else interleaved
     uint32_t page_bits;
-    bool     remote_path;  // remote requests cross a data link
-    uint64_t tie_seed;     // first touch: picks among chiplets that reach a page together
+    uint64_t remote_paths; // chiplets whose remote requests cross a data link, one bit each
+    uint64_t tie_seed;    // first touch: picks among chiplets that reach a page together
     bool     code_local;   // instruction fetches never cross the data link
   };
 
@@ -115,8 +115,8 @@ public:
     // request its partition cannot take yet, as it would find the partition
     , ReqIn(lanes_of(config), SimChannel<MemReq>(this, 1))
     , ReqOut(config.partitions * lanes_of(config), this)
-    , RemoteOut(config.remote_path ? config.partitions * config.ports : 0, this)
-    , RemoteIn(config.remote_path ? config.partitions * config.ports : 0, SimChannel<MemReq>(this, 1))
+    , RemoteOut(config.remote_paths != 0 ? config.partitions * config.ports : 0, this)
+    , RemoteIn(config.remote_paths != 0 ? config.partitions * config.ports : 0, SimChannel<MemReq>(this, 1))
     , config_(config)
     , lanes_(lanes_of(config))
     , interleave_{config.partitions, config.page_bits}
@@ -195,6 +195,11 @@ private:
     return config_.cp_lane && (lane + 1 == lanes_);
   }
 
+  bool has_path(uint32_t lane) const {
+    return lane < config_.partitions * config_.ports
+        && ((config_.remote_paths >> (lane / config_.ports)) & 1) != 0;
+  }
+
   uint64_t page_of(uint64_t addr) const {
     return addr >> config_.page_bits;
   }
@@ -208,7 +213,7 @@ private:
   // A remote request with a data link leaves on its lane's remote path; every
   // other one goes straight to its home's slot for the lane.
   bool send(uint32_t lane, uint32_t home, bool remote, const MemReq& req) {
-    if (remote && config_.remote_path) {
+    if (remote && this->has_path(lane)) {
       if (!RemoteOut.at(lane).try_send(req, 0)) {
         return false;
       }
@@ -339,14 +344,14 @@ private:
         continue;
       }
       bool remote = !from_cp && (h != chiplet);
-      if (remote && config_.remote_path && path_used) {
+      if (remote && this->has_path(lane) && path_used) {
         continue;
       }
       MemReq out(token);
       out.tag = home_tag(token.tag, true, false);
       if (this->send(lane, h, remote, out)) {
         sent |= 1ull << h;
-        path_used |= remote && config_.remote_path;
+        path_used |= remote && this->has_path(lane);
       }
     }
     uint64_t all = (config_.partitions < 64) ? ((1ull << config_.partitions) - 1) : ~0ull;
@@ -387,7 +392,7 @@ public:
     uint32_t partitions;
     uint32_t ports;
     bool     cp_lane;
-    bool     remote_path;
+    uint64_t remote_paths; // chiplets whose remote responses cross a data link, one bit each
   };
 
   std::vector<SimChannel<MemRsp>> RspIn;      // per partition and lane: partition * lanes + lane
@@ -399,8 +404,8 @@ public:
     : SimObject<MemHomeReturn>(ctx, name)
     , RspIn(config.partitions * lanes_of(config), this)
     , RspOut(lanes_of(config), this)
-    , RemoteOut(config.remote_path ? config.partitions * config.ports : 0, this)
-    , RemoteIn(config.remote_path ? config.partitions * config.ports : 0, this)
+    , RemoteOut(config.remote_paths != 0 ? config.partitions * config.ports : 0, this)
+    , RemoteIn(config.remote_paths != 0 ? config.partitions * config.ports : 0, this)
     , config_(config)
     , lanes_(lanes_of(config))
     , answers_(lanes_, 0)
@@ -422,7 +427,7 @@ protected:
     for (uint32_t k = 0; k < lanes_; ++k) {
       bool cluster_lane = (k < config_.partitions * config_.ports);
       uint32_t chiplet = cluster_lane ? k / config_.ports : 0;
-      bool via_path = cluster_lane && config_.remote_path;
+      bool via_path = cluster_lane && ((config_.remote_paths >> chiplet) & 1) != 0;
       // the lane's sources: its local partition and its remote path's output,
       // or every partition when nothing crosses a remote path
       uint32_t num_sources = via_path ? 2 : config_.partitions;

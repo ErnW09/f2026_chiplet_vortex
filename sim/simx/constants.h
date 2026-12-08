@@ -169,6 +169,17 @@ static_assert(VX_CFG_CHIPLET_MEMORY == 0
 static_assert(VX_CFG_CHIPLET_MEMORY == 0 || VX_CFG_MEM_REMOTE_HOPS >= 1,
               "a remote access crosses the data link at least once each way (VX_CFG_MEM_REMOTE_HOPS >= 1)");
 static_assert(MEM_PARTITIONS <= 64, "per-chiplet memory supports at most 64 partitions");
+static_assert(VX_CFG_DATA_LINK_BW == 0 || VX_CFG_DATA_LINK_LATENCY >= 1,
+              "a built data link adds at least one cycle per crossing: a bandwidth limit "
+              "(VX_CFG_DATA_LINK_BW) needs VX_CFG_DATA_LINK_LATENCY >= 1");
+static_assert(VX_CFG_SLOW_CHIPLET >= -1 && VX_CFG_SLOW_CHIPLET < int(VX_CFG_NUM_CLUSTERS),
+              "VX_CFG_SLOW_CHIPLET is a chiplet (cluster) index, or -1 for none");
+static_assert(VX_CFG_SLOW_CHIPLET < 0 || VX_CFG_SLOW_CHIPLET_LINK_LATENCY >= 1,
+              "the slow chiplet always has a link, which adds at least one cycle per crossing: "
+              "set VX_CFG_SLOW_CHIPLET_LINK_LATENCY >= 1");
+static_assert(VX_CFG_SLOW_CHIPLET >= 0
+              || (VX_CFG_SLOW_CHIPLET_LINK_LATENCY == 0 && VX_CFG_SLOW_CHIPLET_LINK_BW == 0),
+              "VX_CFG_SLOW_CHIPLET_LINK_* set without VX_CFG_SLOW_CHIPLET: name the slow chiplet");
 #ifdef VX_CFG_VM_ENABLE
 static_assert(VX_CFG_CHIPLET_MEMORY == 0,
               "per-chiplet memory does not model the device page-table walker: disable VM");

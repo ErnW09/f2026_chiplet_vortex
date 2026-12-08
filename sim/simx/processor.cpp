@@ -40,16 +40,19 @@ static void simx_print_backtrace() {
 }
 
 // Data-link charging: every message carries a header, and a block of data
-// rides with writes, atomics and read responses. Request kinds: rd (LD), wr
-// (ST), amo, other.
-static void data_link_req_size(const MemReq& r, uint32_t& bytes, uint32_t& kind) {
+// rides with writes, atomics and read responses. A request's real size counts
+// only the data bytes its byte mask enables. Request kinds: rd (LD), wr (ST),
+// amo, other.
+static void data_link_req_size(const MemReq& r, uint32_t& bytes, uint32_t& real_bytes, uint32_t& kind) {
   bool data = memop_is_write(r.op) || memop_is_atomic(r.op);
   bytes = VX_CFG_DATA_LINK_HEADER + (data ? VX_CFG_MEM_BLOCK_SIZE : 0);
+  real_bytes = VX_CFG_DATA_LINK_HEADER + (data ? __builtin_popcountll(r.byteen) : 0);
   kind = (r.op == MemOp::LD) ? 0 : (r.op == MemOp::ST) ? 1 : memop_is_atomic(r.op) ? 2 : 3;
 }
 
-static void data_link_rsp_size(const MemRsp& r, uint32_t& bytes, uint32_t& kind) {
+static void data_link_rsp_size(const MemRsp& r, uint32_t& bytes, uint32_t& real_bytes, uint32_t& kind) {
   bytes = VX_CFG_DATA_LINK_HEADER + (r.data ? VX_CFG_MEM_BLOCK_SIZE : 0);
+  real_bytes = bytes;
   kind = 0;
 }
 
@@ -78,8 +81,24 @@ ProcessorImpl::ProcessorImpl()
 
   constexpr bool chiplet_memory = (VX_CFG_CHIPLET_MEMORY != 0);
   constexpr bool first_touch = chiplet_memory && (VX_CFG_MEM_PLACEMENT == 1);
-  constexpr bool data_link = (VX_CFG_DATA_LINK_LATENCY != 0 || VX_CFG_DATA_LINK_BW != 0);
+  // The slow chiplet's lanes take its own link settings, and it always has a
+  // link; every other chiplet takes the global ones.
+  constexpr bool slow_chiplet = (VX_CFG_SLOW_CHIPLET >= 0);
+  constexpr bool global_link = (VX_CFG_DATA_LINK_LATENCY != 0 || VX_CFG_DATA_LINK_BW != 0);
+  constexpr bool data_link = global_link || slow_chiplet;
   constexpr uint32_t mem_lanes = VX_CFG_NUM_CLUSTERS * VX_CFG_L2_MEM_PORTS;
+  auto is_slow = [](uint32_t lane) {
+    return slow_chiplet && (lane / VX_CFG_L2_MEM_PORTS) == uint32_t(VX_CFG_SLOW_CHIPLET);
+  };
+  auto lane_has_link = [&](uint32_t lane) {
+    return is_slow(lane) || global_link;
+  };
+  uint64_t linked_chiplets = 0; // read only by per-chiplet memory, at most 64 partitions
+  for (uint32_t i = 0; i < VX_CFG_NUM_CLUSTERS && i < 64; ++i) {
+    if (lane_has_link(i * VX_CFG_L2_MEM_PORTS)) {
+      linked_chiplets |= 1ull << i;
+    }
+  }
   const PageInterleave interleave{MEM_PARTITIONS, log2ceil(VX_CFG_MEM_PAGE_SIZE)};
 
   // create memory simulator, one per memory partition; with the CP writing
@@ -107,7 +126,16 @@ ProcessorImpl::ProcessorImpl()
 
   // The die-to-die link: a lane's request or response path is a series of
   // crossings, each the same link the hub build has. Each crossing ticks after
-  // whatever feeds it, so it adds exactly its own latency.
+  // whatever feeds it, so it adds exactly its own latency. A chiplet's
+  // bandwidth is split evenly over its L2 memory ports. A lane whose chiplet
+  // has no link gets empty paths.
+  constexpr uint32_t bw_share = VX_CFG_L2_MEM_PORTS;
+  auto link_latency = [&](uint32_t lane) -> uint32_t {
+    return is_slow(lane) ? VX_CFG_SLOW_CHIPLET_LINK_LATENCY : VX_CFG_DATA_LINK_LATENCY;
+  };
+  auto link_bw = [&](uint32_t lane) -> uint32_t {
+    return is_slow(lane) ? VX_CFG_SLOW_CHIPLET_LINK_BW : VX_CFG_DATA_LINK_BW;
+  };
   auto link_name = [&](const char* dir, uint32_t lane, uint32_t hop, uint32_t hops) {
     uint32_t cluster = lane / VX_CFG_L2_MEM_PORTS;
     uint32_t port = lane % VX_CFG_L2_MEM_PORTS;
@@ -120,9 +148,9 @@ ProcessorImpl::ProcessorImpl()
   };
   auto make_req_path = [&](uint32_t lane, uint32_t hops) {
     std::vector<BwLink<MemReq>::Ptr> path;
-    for (uint32_t n = 0; n < hops; ++n) {
-      path.push_back(BwLink<MemReq>::Create(link_name("req", lane, n, hops), VX_CFG_DATA_LINK_LATENCY,
-                                            VX_CFG_DATA_LINK_BW, data_link_req_size));
+    for (uint32_t n = 0; lane_has_link(lane) && n < hops; ++n) {
+      path.push_back(BwLink<MemReq>::Create(link_name("req", lane, n, hops), link_latency(lane),
+                                            link_bw(lane), bw_share, data_link_req_size));
       if (n != 0) {
         path.at(n - 1)->Out.bind(&path.at(n)->In);
       }
@@ -131,9 +159,9 @@ ProcessorImpl::ProcessorImpl()
   };
   auto make_rsp_path = [&](uint32_t lane, uint32_t hops) {
     std::vector<BwLink<MemRsp>::Ptr> path;
-    for (uint32_t n = 0; n < hops; ++n) {
-      path.push_back(BwLink<MemRsp>::Create(link_name("rsp", lane, n, hops), VX_CFG_DATA_LINK_LATENCY,
-                                            VX_CFG_DATA_LINK_BW, data_link_rsp_size));
+    for (uint32_t n = 0; lane_has_link(lane) && n < hops; ++n) {
+      path.push_back(BwLink<MemRsp>::Create(link_name("rsp", lane, n, hops), link_latency(lane),
+                                            link_bw(lane), bw_share, data_link_rsp_size));
       if (n != 0) {
         path.at(n - 1)->Out.bind(&path.at(n)->In);
       }
@@ -148,13 +176,15 @@ ProcessorImpl::ProcessorImpl()
     {
       SimPlatform::LaunchKeepScope keep(CP_ON_L3 != 0);
       mem_return_ = MemHomeReturn::Create("mem-return", MemHomeReturn::Config{
-        MEM_PARTITIONS, VX_CFG_L2_MEM_PORTS, CP_ON_L3 != 0, data_link});
+        MEM_PARTITIONS, VX_CFG_L2_MEM_PORTS, CP_ON_L3 != 0, linked_chiplets});
     }
     if constexpr (data_link) {
       for (uint32_t k = 0; k < mem_lanes; ++k) {
         auto path = make_rsp_path(k, VX_CFG_MEM_REMOTE_HOPS);
-        mem_return_->RemoteOut.at(k).bind(&path.front()->In);
-        path.back()->Out.bind(&mem_return_->RemoteIn.at(k));
+        if (!path.empty()) {
+          mem_return_->RemoteOut.at(k).bind(&path.front()->In);
+          path.back()->Out.bind(&mem_return_->RemoteIn.at(k));
+        }
         data_rsp_links_.push_back(std::move(path));
       }
     }
@@ -235,14 +265,16 @@ ProcessorImpl::ProcessorImpl()
       SimPlatform::LaunchKeepScope keep(CP_ON_L3 != 0);
       mem_router_ = MemHomeRouter::Create("mem-router", MemHomeRouter::Config{
         MEM_PARTITIONS, VX_CFG_L2_MEM_PORTS, CP_ON_L3 != 0, first_touch,
-        log2ceil(VX_CFG_MEM_PAGE_SIZE), data_link, VX_CFG_MEM_TIE_SEED,
+        log2ceil(VX_CFG_MEM_PAGE_SIZE), linked_chiplets, VX_CFG_MEM_TIE_SEED,
         VX_CFG_MEM_CODE_LOCAL != 0});
     }
     if constexpr (data_link) {
       for (uint32_t k = 0; k < mem_lanes; ++k) {
         auto path = make_req_path(k, VX_CFG_MEM_REMOTE_HOPS);
-        mem_router_->RemoteOut.at(k).bind(&path.front()->In);
-        path.back()->Out.bind(&mem_router_->RemoteIn.at(k));
+        if (!path.empty()) {
+          mem_router_->RemoteOut.at(k).bind(&path.front()->In);
+          path.back()->Out.bind(&mem_router_->RemoteIn.at(k));
+        }
         data_req_links_.push_back(std::move(path));
       }
     }
@@ -330,19 +362,21 @@ ProcessorImpl::ProcessorImpl()
         uint32_t k = i * VX_CFG_L2_MEM_PORTS + j;
         auto& l3_req = l3caches_.at(0)->core_req_in.at(k);
         auto& l3_rsp = l3caches_.at(0)->core_rsp_out.at(k);
-        if constexpr (data_link) {
-          // Die-to-die data link between this chiplet's L2 and the shared L3.
-          auto req_path = make_req_path(k, 1);
-          auto rsp_path = make_rsp_path(k, 1);
+        // Die-to-die data link between this chiplet's L2 and the shared L3.
+        auto req_path = make_req_path(k, 1);
+        auto rsp_path = make_rsp_path(k, 1);
+        if (!req_path.empty()) {
           clusters_.at(i)->mem_req_out.at(j).bind(&req_path.front()->In);
           req_path.back()->Out.bind(&l3_req);
           l3_rsp.bind(&rsp_path.front()->In);
           rsp_path.back()->Out.bind(&clusters_.at(i)->mem_rsp_in.at(j));
-          data_req_links_.push_back(std::move(req_path));
-          data_rsp_links_.push_back(std::move(rsp_path));
         } else {
           clusters_.at(i)->mem_req_out.at(j).bind(&l3_req);
           l3_rsp.bind(&clusters_.at(i)->mem_rsp_in.at(j));
+        }
+        if constexpr (data_link) {
+          data_req_links_.push_back(std::move(req_path));
+          data_rsp_links_.push_back(std::move(rsp_path));
         }
       }
     }
@@ -603,14 +637,23 @@ int ProcessorImpl::run() {
   }
 
   if (!data_req_links_.empty()) {
+    uint32_t links = 0;
+    for (auto& path : data_req_links_) {
+      links += path.empty() ? 0 : 1;
+    }
     std::cout << "DATALINK: clusters=" << VX_CFG_NUM_CLUSTERS
               << ", ports_per_cluster=" << VX_CFG_L2_MEM_PORTS
-              << ", links=" << data_req_links_.size() << std::endl;
+              << ", links=" << links << std::endl;
   }
   // Per-link traffic for this launch. req kinds: rd (LD), wr (ST), amo, other.
   // rsp: read responses. Each pair is messages/bytes. Every crossing of a path
   // carries the same messages, counted once; bandwidth stalls add up over them.
+  // wr_real_bytes and amo_real_bytes charge each write and atomic its header
+  // and the data bytes its byte mask enables, not a full block.
   for (uint32_t k = 0; k < data_req_links_.size(); ++k) {
+    if (data_req_links_[k].empty()) {
+      continue;
+    }
     const auto& q = data_req_links_[k].front()->stats();
     const auto& r = data_rsp_links_[k].front()->stats();
     uint64_t q_stall = 0, r_stall = 0;
@@ -630,7 +673,9 @@ int ProcessorImpl::run() {
               << " req_other=" << q.msgs[3] << "/" << q.bytes[3]
               << " rsp_rd=" << r.msgs[0] << "/" << r.bytes[0]
               << " req_bw_stall=" << q_stall
-              << " rsp_bw_stall=" << r_stall << std::endl;
+              << " rsp_bw_stall=" << r_stall
+              << " wr_real_bytes=" << q.real_bytes[1]
+              << " amo_real_bytes=" << q.real_bytes[2] << std::endl;
   }
 
   // Per-chiplet memory: this launch's requests from each chiplet's L2 by the

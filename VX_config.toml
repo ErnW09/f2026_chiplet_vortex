@@ -392,15 +392,27 @@ VX_CFG_KMU_LAUNCH_CREDITS = 2
 VX_CFG_CHIPLET_DISPATCH = 0
 # Data link: the die-to-die path between each chiplet (cluster) and the shared
 # L3 (with per-chiplet memory, the path of a remote access), one lane for
-# requests and one for responses per L2 memory port. LATENCY is the cycles added
-# each way on top of the stock 1-cycle crossing. BW is the bytes per cycle each
-# lane can carry (0 = unlimited). HEADER is the bytes of command and address on
-# every message; a block of VX_CFG_MEM_BLOCK_SIZE bytes of data rides with
-# writes, atomics and read responses. LATENCY = 0 and BW = 0 builds no link and
+# requests and one for responses per L2 memory port. LATENCY is the cycles one
+# crossing adds each way over the stock wiring. A built link adds at least 1,
+# so a link with a bandwidth limit needs LATENCY >= 1. BW is the bytes per cycle
+# each chiplet can carry in each direction (0 = unlimited), split evenly over
+# its L2 memory ports; a port's share need not be a whole number of bytes.
+# HEADER is the bytes of command and address on every message; a block of
+# VX_CFG_MEM_BLOCK_SIZE bytes of data rides with writes, atomics and read
+# responses, and is charged in full. LATENCY = 0 and BW = 0 builds no link and
 # is stock Vortex.
 VX_CFG_DATA_LINK_LATENCY = 0
 VX_CFG_DATA_LINK_BW = 0
 VX_CFG_DATA_LINK_HEADER = 8
+# Slow chiplet: chiplet SLOW_CHIPLET's own lanes take these two settings in
+# place of the two above, with the same meanings; -1 is no slow chiplet. Its
+# link is built even when the global one is off, so LATENCY >= 1. With
+# per-chiplet memory they set its remote paths: the requests it sends and the
+# responses it gets back. Remote paths belong to the requester, so accesses
+# from other chiplets to pages homed on the slow chiplet are not slowed.
+VX_CFG_SLOW_CHIPLET = -1
+VX_CFG_SLOW_CHIPLET_LINK_LATENCY = 0
+VX_CFG_SLOW_CHIPLET_LINK_BW = 0
 # Memory model. 0: hub memory, one shared L3 and one DRAM behind every chiplet
 # (memory stacked on the hub). 1: per-chiplet memory, each cluster owns a
 # partition, an L3 of L3_SIZE / NUM_CLUSTERS in front of its own DRAM, all in

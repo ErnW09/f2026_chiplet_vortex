@@ -114,8 +114,8 @@ private:
 
   // Die-to-die data link lanes, one request and one response path per cluster
   // memory port, each a series of link crossings: one to the hub L3, or a
-  // remote access's hops with per-chiplet memory. Empty when the link is off
-  // (latency 0 and unlimited bandwidth).
+  // remote access's hops with per-chiplet memory. Empty when no chiplet has a
+  // link; a lane whose chiplet has none has empty paths.
   std::vector<std::vector<BwLink<MemReq>::Ptr>> data_req_links_;
   std::vector<std::vector<BwLink<MemRsp>::Ptr>> data_rsp_links_;
   std::vector<Cluster::Ptr> clusters_;
